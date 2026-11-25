@@ -296,6 +296,14 @@ The contract is the parity surface for the ported engine:
   shards (state snapshot, legal action candidates, chosen action, match
   outcome) with a documented shard schema on top of these same types; the
   tensor layout stays outside this contract.
+- **Rust backend (PLAN.md Part 8):** the port lives in the sibling `forge-rs`
+  repo. Its `parity` crate consumes exactly this surface: the
+  `BaselineStateHasher` canonical state string (SHA-256), the
+  `GoldenActionCodec` tokens, and the `GoldenTrace` report format are the
+  shared fixture format (the three golden traces are committed to
+  `forge-rs/fixtures/golden/`). Input spec, report format, and the corpus
+  procedure are documented in `../../forge-rs/docs/parity.md`; the JSONL TCP
+  wire protocol in `../../forge-rs/docs/protocol.md`.
 
 ## 7. Test guards (existing)
 
