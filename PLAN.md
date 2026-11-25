@@ -70,7 +70,7 @@ Port the single-player game/rules/AI engine into a **new standalone Rust repo** 
 - [x] 34.3 Fixtures + docs: copy the 3 golden traces into `forge-rs` (`fixtures/golden/`); finalize `docs/parity.md` (input spec, report format, how to add corpus entries); pointer note in forge `docs/baseline/StateActionContract.md` 6.2. GATE + RUSTGATE green.
 
 ### Phase 35 — Core Rules & Zones (golden-trace parity)
-- [ ] 35.1 `forge-protocol`: port the schemas (`BaselineSnapshot`/`BaselineDelta`/`BaselinePrompt`/`BaselineAction`, VERSION=2, key encoding, type tags 0-4) + serde JSONL wire; unit tests with Java-emitted parity vectors (key encoding incl. negative ids, version gate).
+- [x] 35.1 `forge-protocol`: port the schemas (`BaselineSnapshot`/`BaselineDelta`/`BaselinePrompt`/`BaselineAction`, VERSION=2, key encoding, type tags 0-4) + serde JSONL wire; unit tests with Java-emitted parity vectors (key encoding incl. negative ids, version gate).
 - [ ] 35.2 `forge-data` golden slice: card loader for the traces' card subset + `TypeLists.txt` parsing (the 30.1 gotcha: basic lands need tap-for-mana) + Commander format rules + deck-file parser for harness inputs.
 - [ ] 35.3 `forge-engine` core: mulligan, turn structure (beginning/main/combat/end), priority/pass, zones (hand, battlefield+tap, library, graveyard, exile, command), stack (cast/resolve), mana (pool, payment, `CostPartMana.canPay` stub semantics), the synthetic "Commander Effect" command-zone cast, life totals, win/loss (life zero, milling); bit-for-bit `MyRandom` port (P5) with the committed vector test.
 - [ ] 35.4 Parity: Rust engine replays golden-3000{1,2,3} — per-step SHA-256 equality, 57 steps each; committed test in `parity` runs under RUSTGATE. **Acceptance gate for Phase 35.**
