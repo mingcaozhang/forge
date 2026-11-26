@@ -76,7 +76,7 @@ Port the single-player game/rules/AI engine into a **new standalone Rust repo** 
 - [x] 35.4 Parity: Rust engine replays golden-3000{1,2,3} — per-step SHA-256 equality, 57 steps each; committed test in `parity` runs under RUSTGATE. **Acceptance gate for Phase 35.**
 
 ### Phase 36 — Cards, Triggers, Replacement Effects & AI (increments, parity-gated)
-- [ ] 36.1 Java: corpus generator (main class in `forge.baseline.parity`, NOT in GATE): K seeded AI-vs-AI matches via `BaselineBatchRunner` (fixed policy mix) — emit committed corpus inputs + reports under `forge-rs/fixtures/corpus/`. GATE green.
+- [x] 36.1 Java: corpus generator (main class in `forge.baseline.parity`, NOT in GATE): K seeded AI-vs-AI matches via `BaselineBatchRunner` (fixed policy mix) — emit committed corpus inputs + reports under `forge-rs/fixtures/corpus/`. GATE green.
 - [ ] 36.2 `forge-data` full: parse the full card DB (34,481 cards) — fields, types/supertypes/subtypes, abilities (static/activated/instantaneous), triggers, replacement effects, formats, editions, combo lists; count + per-card field-hash spot-checks against a Java-emitted manifest.
 - [ ] 36.3 `forge-engine` abilities: port card ability/script execution + continuous/replacement layers in frequency-ordered increments; each increment adds the corpus games that exercise it and keeps the full corpus green (RUSTGATE).
 - [ ] 36.4 `forge-ai`: port the AI decision logic (`PlayerControllerAi` equivalent, combo knowledge from `commander-combos.txt` etc.) — parity on full AI-vs-AI matches (no scripted policy).
