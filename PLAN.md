@@ -77,7 +77,7 @@ Port the single-player game/rules/AI engine into a **new standalone Rust repo** 
 
 ### Phase 36 — Cards, Triggers, Replacement Effects & AI (increments, parity-gated)
 - [x] 36.1 Java: corpus generator (main class in `forge.baseline.parity`, NOT in GATE): K seeded AI-vs-AI matches via `BaselineBatchRunner` (fixed policy mix) — emit committed corpus inputs + reports under `forge-rs/fixtures/corpus/`. GATE green.
-- [ ] 36.2 `forge-data` full: parse the full card DB (34,481 cards) — fields, types/supertypes/subtypes, abilities (static/activated/instantaneous), triggers, replacement effects, formats, editions, combo lists; count + per-card field-hash spot-checks against a Java-emitted manifest.
+- [x] 36.2 `forge-data` full: parse the full card DB (34,481 cards) — fields, types/supertypes/subtypes, abilities (static/activated/instantaneous), triggers, replacement effects, formats, editions, combo lists; count + per-card field-hash spot-checks against a Java-emitted manifest.
 - [ ] 36.3 `forge-engine` abilities: port card ability/script execution + continuous/replacement layers in frequency-ordered increments; each increment adds the corpus games that exercise it and keeps the full corpus green (RUSTGATE).
 - [ ] 36.4 `forge-ai`: port the AI decision logic (`PlayerControllerAi` equivalent, combo knowledge from `commander-combos.txt` etc.) — parity on full AI-vs-AI matches (no scripted policy).
 - [ ] 36.5 Expand corpus to real Commander decks (fixed deck list, fresh seeds) — full corpus green; parity status recorded in PROGRESS.md.
