@@ -20,11 +20,14 @@ import java.util.List;
  * golden traces. The canonical string captures the turn/phase, the active
  * player, and — for each player in stable order — life, lands played this turn,
  * the mana pool, and the card ids in the game zones (sorted by id so the
- * fingerprint is independent of collection iteration order). The magic stack is
- * captured in order by ability key plus source-card id. The fingerprint is the
- * SHA-256 of the canonical string, so a fixed game state always yields the same
- * 64-character hex digest, and any divergence in the replayed game surfaces as
- * a hash mismatch at the first step it occurs.
+ * fingerprint is independent of collection iteration order). Battlefield cards
+ * additionally carry a {@code ~<power>/<toughness>} suffix (creatures render
+ * their current P/T, so counter placement shifts it; non-creatures render
+ * {@code -/-}). The magic stack is captured in order by ability key plus
+ * source-card id. The fingerprint is the SHA-256 of the canonical string, so a
+ * fixed game state always yields the same 64-character hex digest, and any
+ * divergence in the replayed game surfaces as a hash mismatch at the first step
+ * it occurs.
  *
  * <p>This class is UI-agnostic: it only reads the Swing-free game view model.
  */
@@ -89,8 +92,24 @@ public final class BaselineStateHasher {
             sb.append(card.getId());
             if (includeTapped) {
                 sb.append(card.isTapped() ? 't' : 'u');
+                appendPt(sb, card);
             }
             sb.append(',');
+        }
+    }
+
+    /**
+     * Append the {@code ~<power>/<toughness>} suffix for a battlefield card.
+     * Creatures render their current P/T, so a placed +1/+1 counter shifts it
+     * (2/2 to 3/3) and counter-placement effects become observable; non-creature
+     * permanents (the basic lands) render {@code -/-}.
+     */
+    private static void appendPt(StringBuilder sb, CardView card) {
+        CardView.CardStateView state = card.getCurrentState();
+        if (state.isCreature()) {
+            sb.append('~').append(state.getPower()).append('/').append(state.getToughness());
+        } else {
+            sb.append("~-/-");
         }
     }
 
