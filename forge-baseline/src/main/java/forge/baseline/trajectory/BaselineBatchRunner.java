@@ -1,6 +1,8 @@
 package forge.baseline.trajectory;
 
+import forge.CardStorageReader;
 import forge.LobbyPlayer;
+import forge.StaticData;
 import forge.baseline.action.BaselineAction;
 import forge.baseline.engine.BaselineEngine;
 import forge.baseline.engine.ScriptedLobbyPlayer;
@@ -105,6 +107,7 @@ public final class BaselineBatchRunner {
         // same initialization EngineRig performs per test.
         Localizer.getInstance().initialize("en-US", langDir());
         Lang.createInstance("en-US");
+        ensureStaticData();
         try {
             Files.createDirectories(shardDir);
         } catch (IOException e) {
@@ -237,8 +240,31 @@ public final class BaselineBatchRunner {
         }
     }
 
+    private static void ensureStaticData() {
+        StaticData current = StaticData.instance();
+        if (current != null && current.getAllTokens() != null) {
+            return;
+        }
+        synchronized (StaticData.class) {
+            current = StaticData.instance();
+            if (current != null && current.getAllTokens() != null) {
+                return;
+            }
+            String res = resDir();
+            CardStorageReader cards = new CardStorageReader(res + "/cardsfolder", null, true);
+            CardStorageReader tokens = new CardStorageReader(res + "/tokenscripts", null, false);
+            new StaticData(cards, tokens, null, null, res + "/editions", res + "/custom/editions",
+                    res + "/blockdata", res + "/setlookup", "Latest Art All Editions", true, false, false, false);
+        }
+    }
+
     private static String langDir() {
         String override = System.getProperty("forge.baseline.langDir");
         return override != null ? override : "../forge-gui/res/languages/";
+    }
+
+    private static String resDir() {
+        String override = System.getProperty("forge.baseline.resDir");
+        return override != null ? override : "../forge-gui/res";
     }
 }
