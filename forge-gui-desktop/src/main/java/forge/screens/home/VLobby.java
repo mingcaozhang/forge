@@ -50,6 +50,10 @@ public class VLobby implements ILobbyView {
 
     private final StartButton btnStart  = new StartButton();
     private final JPanel pnlStart = new JPanel(new MigLayout("insets 0, gap 0, wrap 2"));
+    private final FCheckBox chkRustBackend = new FCheckBox("Use Rust backend");
+    private final FSpinner spinRustPort = new FSpinner.Builder()
+            .initialValue(prefs.getPrefInt(FPref.RUST_SERVER_PORT))
+            .minValue(1).maxValue(65535).build();
     private final JPanel constructedFrame = new JPanel(new MigLayout("insets 0, gap 0, wrap 2, hidemode 3")); // Main content frame
 
     // Player frame elements
@@ -116,8 +120,20 @@ public class VLobby implements ILobbyView {
     }
 
     private void addConstructedStartControls() {
-        pnlStart.setLayout(new MigLayout("insets 0, gap 0, wrap 2"));
+        pnlStart.setLayout(new MigLayout("insets 0, gap 6, wrap 1, alignx center"));
         pnlStart.add(btnStart, "align center");
+
+        chkRustBackend.setSelected(prefs.getPrefBoolean(FPref.RUST_BACKEND_ENABLED));
+        chkRustBackend.addActionListener(e -> {
+            prefs.setPref(FPref.RUST_BACKEND_ENABLED, chkRustBackend.isSelected());
+            spinRustPort.setEnabled(chkRustBackend.isSelected());
+        });
+        spinRustPort.setValue(prefs.getPrefInt(FPref.RUST_SERVER_PORT));
+        spinRustPort.setEnabled(chkRustBackend.isSelected());
+        spinRustPort.addChangeListener(e ->
+                prefs.setPref(FPref.RUST_SERVER_PORT, String.valueOf((Integer) spinRustPort.getValue())));
+        pnlStart.add(chkRustBackend, "align center");
+        pnlStart.add(spinRustPort, "align center, w 90px");
     }
 
     public void updateDeckPanel() {

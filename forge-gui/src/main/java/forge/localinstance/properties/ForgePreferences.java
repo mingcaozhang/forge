@@ -211,6 +211,9 @@ public class ForgePreferences extends AbstractPreferences<ForgePreferences.FPref
         //MATCH_EXPERIMENTAL_RESTORE("false"),
 
         ENFORCE_DECK_LEGALITY ("true"),
+        RUST_BACKEND_ENABLED ("false"),
+        RUST_SERVER_HOST ("127.0.0.1"),
+        RUST_SERVER_PORT ("7878"),
         PERFORMANCE_MODE ("false"),
         FILTERED_HANDS ("false"),
         MULLIGAN_RULE(MulliganDefs.getDefaultRule().name()),

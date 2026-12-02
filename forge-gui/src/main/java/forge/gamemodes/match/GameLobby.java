@@ -18,22 +18,27 @@ import forge.game.IHasGameType;
 import forge.game.player.Player;
 import forge.game.player.RegisteredPlayer;
 import forge.gamemodes.net.event.UpdateLobbyPlayerEvent;
+import forge.gamemodes.net.rust.RustDeckSpec;
+import forge.gamemodes.net.rust.RustGameLauncher;
 import forge.gui.GuiBase;
 import forge.gui.interfaces.IGuiGame;
 import forge.gui.util.SOptionPane;
 import forge.interfaces.IGameController;
 import forge.interfaces.IUpdateable;
 import forge.localinstance.properties.ForgePreferences.FPref;
+import forge.localinstance.properties.IPreferences;
 import forge.model.FModel;
 import forge.player.GamePlayerUtil;
 import forge.util.Localizer;
 import forge.util.NameGenerator;
 
+import java.io.IOException;
 import java.io.Serializable;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
 
 public abstract class GameLobby implements IHasGameType {
     private final static int MAX_PLAYERS = 8;
@@ -354,6 +359,10 @@ public abstract class GameLobby implements IHasGameType {
             return null;
         }
 
+        if (useRustBackend()) {
+            return startRustMatch(activeSlots);
+        }
+
         final Set<GameType> variantTypes = data.appliedVariants;
 
         final boolean isCommanderMatch = !variantTypes.isEmpty() && variantTypes.contains(GameType.Commander);
@@ -467,6 +476,53 @@ public abstract class GameLobby implements IHasGameType {
             hostedMatch.gameControllers = gameControllers;
 
             onGameStarted();
+        };
+    }
+
+    private boolean useRustBackend() {
+        return FModel.getPreferences().getPrefBoolean(FPref.RUST_BACKEND_ENABLED);
+    }
+
+    /** Builds a runnable that connects to the Rust server and plays the human vs AI match there. */
+    private Runnable startRustMatch(final List<LobbySlot> activeSlots) {
+        LobbySlot humanSlot = null;
+        LobbySlot aiSlot = null;
+        for (final LobbySlot slot : activeSlots) {
+            if (slot.getType() == LobbySlotType.LOCAL) {
+                humanSlot = slot;
+            } else if (slot.getType() == LobbySlotType.AI) {
+                aiSlot = slot;
+            }
+        }
+        if (activeSlots.size() != 2 || humanSlot == null || aiSlot == null) {
+            SOptionPane.showMessageDialog(Localizer.getInstance().getMessage("lblRequiredLeastTwoPlayerStartGame"));
+            return null;
+        }
+        if (humanSlot.getDeck() == null || aiSlot.getDeck() == null) {
+            SOptionPane.showMessageDialog(Localizer.getInstance().getMessage("lblPleaseSpecifyPlayerDeck", humanSlot.getName()));
+            return null;
+        }
+
+        final IGuiGame gui = getGui(data.slots.indexOf(humanSlot));
+        final String humanName = humanSlot.getName();
+        final String aiName = aiSlot.getName();
+        final Deck humanDeck = humanSlot.getDeck();
+        final Deck aiDeck = aiSlot.getDeck();
+        final IPreferences prefs = FModel.getPreferences();
+        final String host = prefs.getPref(FPref.RUST_SERVER_HOST);
+        final int port = prefs.getPrefInt(FPref.RUST_SERVER_PORT);
+
+        return () -> {
+            try {
+                final RustGameLauncher launcher = RustGameLauncher.connect(gui, host, port, this::onMatchOver);
+                launcher.start(ThreadLocalRandom.current().nextLong(),
+                        RustDeckSpec.toDeckSpec(humanDeck, humanName),
+                        RustDeckSpec.toDeckSpec(aiDeck, aiName),
+                        humanName, aiName);
+                onGameStarted();
+            } catch (final IOException e) {
+                SOptionPane.showErrorDialog("Could not connect to the Rust backend at " + host + ":" + port, "Rust Backend");
+            }
         };
     }
 
