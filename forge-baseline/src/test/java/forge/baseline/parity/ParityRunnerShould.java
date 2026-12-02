@@ -24,10 +24,10 @@ public class ParityRunnerShould {
 
     @Test
     public void reproducesGoldenTrace30001StepLines() throws Exception {
-        ParityRunner.ParityReport report = ParityRunner.run(new ParityRunner.ParityOptions(30001L,
+        ParityRunner.ParityReport report = ParityRunner.run(ParityRunner.ParityOptions.of(30001L,
                 List.of(goldenDir().resolve("golden-rig-1.deckspec"),
                         goldenDir().resolve("golden-rig-2.deckspec")),
-                null, "fixed", false, null, 120_000));
+                null, "fixed", false));
 
         GoldenTrace golden = loadGolden(30001L);
         assertThat(report.version()).isEqualTo(GoldenTrace.VERSION);

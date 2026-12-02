@@ -3,6 +3,7 @@ package forge.baseline.parity;
 import forge.LobbyPlayer;
 import forge.ai.LobbyPlayerAi;
 import forge.baseline.action.BaselineAction;
+import forge.baseline.engine.AiPromptLobbyPlayer;
 import forge.baseline.engine.BaselineEngine;
 import forge.baseline.engine.ScriptedLobbyPlayer;
 import forge.baseline.golden.BaselineStateHasher;
@@ -61,6 +62,8 @@ public final class ParityRunner {
 
     private static final Path DEFAULT_RES_DIR = Path.of("..", "forge-gui", "res");
     private static final long DEFAULT_TIMEOUT_MILLIS = 120_000;
+    /** The pass-prompt cap for an AI-vs-AI run (the golden rig never ends). */
+    private static final int DEFAULT_AI_PROMPT_CAP = 120;
 
     private ParityRunner() {
     }
@@ -73,7 +76,9 @@ public final class ParityRunner {
             String policyName,
             boolean fullState,
             Path resDir,
-            long timeoutMillis) {
+            long timeoutMillis,
+            boolean aiVsAi,
+            int promptCap) {
 
         public ParityOptions {
             deckSpecs = List.copyOf(deckSpecs);
@@ -83,7 +88,7 @@ public final class ParityRunner {
         public static ParityOptions of(long seed, List<Path> deckSpecs, Path actionsFile,
                                        String policyName, boolean fullState) {
             return new ParityOptions(seed, deckSpecs, actionsFile, policyName,
-                    fullState, null, DEFAULT_TIMEOUT_MILLIS);
+                    fullState, null, DEFAULT_TIMEOUT_MILLIS, false, DEFAULT_AI_PROMPT_CAP);
         }
     }
 
@@ -129,11 +134,15 @@ public final class ParityRunner {
             throw new ParityException("a Commander match needs at least two deck specs, got "
                     + options.deckSpecs().size());
         }
-        if (options.actionsFile() == null == (options.policyName() == null)) {
+        if (!options.aiVsAi() && options.actionsFile() == null == (options.policyName() == null)) {
             throw new ParityException("exactly one of actionsFile / policyName is required");
         }
         if (options.timeoutMillis() <= 0) {
             throw new ParityException("timeoutMillis must be > 0, was " + options.timeoutMillis());
+        }
+        if (options.aiVsAi() && options.promptCap() <= 0) {
+            throw new ParityException("promptCap must be > 0 for an AI-vs-AI run, was "
+                    + options.promptCap());
         }
 
         Path resDir = resolveResDir(options);
@@ -153,19 +162,27 @@ public final class ParityRunner {
 
         ActionPolicy policy = null;
         List<String> actionTokens = null;
-        if (options.policyName() != null) {
-            policy = ParityPolicies.byName(options.policyName());
-        } else {
-            actionTokens = readActionTokens(options.actionsFile());
+        if (!options.aiVsAi()) {
+            if (options.policyName() != null) {
+                policy = ParityPolicies.byName(options.policyName());
+            } else {
+                actionTokens = readActionTokens(options.actionsFile());
+            }
         }
 
         List<LobbyPlayer> players = new ArrayList<>(names.size());
         for (int i = 0; i < names.size(); i++) {
-            // Player 0 is the scripted side fed from the file or the policy;
-            // every other seat is driven by the non-interactive AI controller.
-            players.add(i == 0
-                    ? new ScriptedLobbyPlayer(names.get(0))
-                    : new LobbyPlayerAi(names.get(i), null));
+            if (options.aiVsAi()) {
+                // Full AI-vs-AI run: every seat is the real, seeded AI, but each
+                // still surfaces its pass-priority decisions as prompt snapshots.
+                players.add(new AiPromptLobbyPlayer(names.get(i)));
+            } else {
+                // Player 0 is the scripted side fed from the file or the policy;
+                // every other seat is driven by the non-interactive AI controller.
+                players.add(i == 0
+                        ? new ScriptedLobbyPlayer(names.get(0))
+                        : new LobbyPlayerAi(names.get(i), null));
+            }
         }
 
         BaselineEngine engine = new BaselineEngine(options.seed(), decks, players);
@@ -175,6 +192,36 @@ public final class ParityRunner {
             awaitInitialSnapshot(engine, deadline);
 
             List<ParityStep> steps = new ArrayList<>();
+            if (options.aiVsAi()) {
+                // Full AI-vs-AI run: no fed actions. Record each pass-priority
+                // prompt snapshot (the state at the decision point) with the
+                // placeholder token "AI", bounded by the prompt cap (the golden
+                // rig never ends, so the match is cut off at the cap).
+                while (steps.size() < options.promptCap() && engine.getFailure() == null) {
+                    if (System.currentTimeMillis() > deadline) {
+                        throw new ParityException("the match stalled after " + steps.size()
+                                + " prompts within " + options.timeoutMillis() + " ms");
+                    }
+                    List<BaselineSnapshot> prompts = engine.getPromptSnapshots();
+                    if (prompts.size() <= steps.size()) {
+                        sleep(10);
+                        continue;
+                    }
+                    BaselineSnapshot prompt = prompts.get(steps.size());
+                    steps.add(new ParityStep(
+                            "AI",
+                            BaselineStateHasher.hash(prompt),
+                            options.fullState() ? BaselineStateHasher.canonicalString(prompt) : null));
+                }
+                if (engine.getFailure() != null) {
+                    throw new ParityException("the game thread failed", engine.getFailure());
+                }
+                String outcome = engine.getOutcome() != null
+                        ? outcomeLine(engine.getOutcome())
+                        : "cap=" + options.promptCap();
+                return new ParityReport(GoldenTrace.VERSION, options.seed(), steps, outcome);
+            }
+
             int fed = 0;
             while (engine.getOutcome() == null && engine.getFailure() == null) {
                 if (System.currentTimeMillis() > deadline) {
@@ -193,7 +240,7 @@ public final class ParityRunner {
                 } else {
                     if (fed >= actionTokens.size()) {
                         throw new ParityException("the action file ran out after " + fed
-                                + " decisions; the match had not ended");
+                            + " decisions; the match had not ended");
                     }
                     try {
                         action = GoldenActionCodec.decode(actionTokens.get(fed), prompt);
@@ -255,6 +302,8 @@ public final class ParityRunner {
         Path resDir = null;
         long timeoutMillis = DEFAULT_TIMEOUT_MILLIS;
         Path out = null;
+        boolean aiVsAi = false;
+        int promptCap = DEFAULT_AI_PROMPT_CAP;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -268,6 +317,8 @@ public final class ParityRunner {
                 case "--res-dir" -> resDir = Path.of(value(args, ++i, arg));
                 case "--timeout-seconds" -> timeoutMillis = parseLong(value(args, ++i, arg)) * 1000;
                 case "--out" -> out = Path.of(value(args, ++i, arg));
+                case "--ai" -> aiVsAi = true;
+                case "--prompt-cap" -> promptCap = (int) parseLong(value(args, ++i, arg));
                 case "--help", "-h" -> {
                     printUsage();
                     return;
@@ -287,11 +338,14 @@ public final class ParityRunner {
             if (deckSpecs.size() < 2) {
                 throw new ParityException("at least two --deck specs are required (one per player)");
             }
-            if (actionsFile == null == (policyName == null)) {
-                throw new ParityException("exactly one of --actions / --policy is required");
+            if (!aiVsAi && actionsFile == null == (policyName == null)) {
+                throw new ParityException("exactly one of --actions / --policy is required (not needed with --ai)");
             }
             if (timeoutMillis <= 0) {
                 throw new ParityException("--timeout-seconds must be > 0");
+            }
+            if (aiVsAi && promptCap <= 0) {
+                throw new ParityException("--prompt-cap must be > 0");
             }
         } catch (ParityException e) {
             System.err.println("usage error: " + e.getMessage());
@@ -302,7 +356,7 @@ public final class ParityRunner {
         ParityReport report;
         try {
             report = run(new ParityOptions(seed, deckSpecs, actionsFile, policyName,
-                    fullState, resDir, timeoutMillis));
+                    fullState, resDir, timeoutMillis, aiVsAi, promptCap));
         } catch (ParityException e) {
             System.err.println("parity run failed: " + e.getMessage());
             if (e.getCause() != null) {
@@ -413,13 +467,18 @@ public final class ParityRunner {
     private static void printUsage() {
         System.out.println("""
                 usage: ParityRunner --seed <long> --deck <file> --deck <file> ...
-                              (--actions <file> | --policy <fixed|pass>)
-                              [--full-state] [--res-dir <dir>] [--timeout-seconds <n>]
-                              [--out <file>]
+                              (--actions <file> | --policy <fixed|pass> | --ai)
+                              [--prompt-cap <n>] [--full-state] [--res-dir <dir>]
+                              [--timeout-seconds <n>] [--out <file>]
 
                 Runs a seeded headless Commander match and prints a parity report:
                 one "<action-token> <state-hash>" line per scripted decision, then
                 an "outcome=..." line. With --full-state each step line also
-                carries the full canonical state string.""");
+                carries the full canonical state string.
+
+                With --ai, both seats are the real (seeded) AI, no actions are fed,
+                and each pass-priority decision is recorded with the token "AI";
+                the run is cut off at --prompt-cap prompts (the golden rig never
+                ends). This is the Phase 36.4 full AI-vs-AI parity run.""");
     }
 }

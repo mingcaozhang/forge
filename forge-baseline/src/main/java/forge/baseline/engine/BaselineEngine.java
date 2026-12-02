@@ -5,6 +5,7 @@ import forge.CardStorageReader;
 import forge.LobbyPlayer;
 import forge.StaticData;
 import forge.baseline.action.BaselineAction;
+import forge.baseline.golden.BaselineStateHasher;
 import forge.card.CardType;
 import forge.baseline.state.BaselineDelta;
 import forge.baseline.state.BaselinePrompt;
@@ -14,6 +15,7 @@ import forge.game.Game;
 import forge.game.GameOutcome;
 import forge.game.GameRules;
 import forge.game.GameType;
+import forge.game.GameView;
 import forge.game.Match;
 import forge.game.event.GameEvent;
 import forge.game.event.GameEventPlayerPriority;
@@ -137,6 +139,8 @@ public final class BaselineEngine {
         for (LobbyPlayer player : players) {
             if (player instanceof ScriptedLobbyPlayer scripted) {
                 scripted.bind(this);
+            } else if (player instanceof AiPromptLobbyPlayer aiPrompt) {
+                aiPrompt.bind(this);
             }
         }
 
@@ -300,7 +304,10 @@ public final class BaselineEngine {
      */
     void emitPromptSnapshot(BaselinePrompt prompt) {
         flushPendingDeltas();
-        BaselineSnapshot snapshot = new BaselineSnapshot(sync.getCurrentSequence(), game.getView(), prompt);
+        GameView view = game.getView();
+        String canonical = BaselineStateHasher.canonicalString(view);
+        BaselineSnapshot snapshot = BaselineSnapshot.withFrozenState(
+                sync.getCurrentSequence(), view, prompt, canonical, BaselineStateHasher.hash(view));
         promptSnapshots.add(snapshot);
         pendingPromptSnapshot = snapshot;
         emit(snapshot);

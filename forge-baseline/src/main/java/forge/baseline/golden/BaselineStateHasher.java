@@ -36,18 +36,38 @@ public final class BaselineStateHasher {
     private BaselineStateHasher() {
     }
 
-    /** The 64-char lowercase hex SHA-256 of {@link #canonicalString(BaselineSnapshot)}. */
+    /**
+     * The 64-char lowercase hex SHA-256 of the snapshot's frozen state when it
+     * has one, otherwise of the live {@link #canonicalString(BaselineSnapshot)}.
+     */
     public static String hash(BaselineSnapshot snapshot) {
+        if (snapshot.getFrozenHash() != null) {
+            return snapshot.getFrozenHash();
+        }
         return sha256(canonicalString(snapshot));
     }
 
+    /** The 64-char lowercase hex SHA-256 of {@link #canonicalString(GameView)}. */
+    public static String hash(GameView game) {
+        return sha256(canonicalString(game));
+    }
+
     /**
-     * The order-independent canonical description of the state. Exposed
+     * The order-independent canonical description of the snapshot. Exposed
      * separately from {@link #hash} so a test can assert on the exact diverging
      * content when a hash mismatch occurs.
      */
     public static String canonicalString(BaselineSnapshot snapshot) {
-        GameView game = snapshot.getGameView();
+        if (snapshot.getFrozenCanonical() != null) {
+            return snapshot.getFrozenCanonical();
+        }
+        return canonicalString(snapshot.getGameView());
+    }
+
+    /**
+     * The order-independent canonical description of a live game view.
+     */
+    public static String canonicalString(GameView game) {
         StringBuilder sb = new StringBuilder(2048);
         sb.append('T').append(game.getTurn())
                 .append("|P").append(game.getPhase())
