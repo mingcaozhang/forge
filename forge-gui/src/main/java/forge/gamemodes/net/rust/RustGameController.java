@@ -1,0 +1,423 @@
+package forge.gamemodes.net.rust;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import forge.game.card.CardView;
+import forge.game.phase.PhaseType;
+import forge.game.player.PlayerView;
+import forge.game.spellability.SpellAbilityView;
+import forge.game.spellability.StackItemView;
+import forge.gamemodes.match.DrawOfferMessage;
+import forge.gamemodes.match.NextGameDecision;
+import forge.gamemodes.match.YieldController;
+import forge.gamemodes.match.YieldStateSnapshot;
+import forge.gamemodes.match.YieldUpdate;
+import forge.interfaces.IDevModeCheats;
+import forge.interfaces.IGameController;
+import forge.interfaces.IMacroSystem;
+import forge.localinstance.properties.ForgePreferences.FPref;
+import forge.game.player.actions.PlayerAction;
+import forge.player.AutoYieldStore;
+import forge.util.ITriggerEvent;
+
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Map;
+
+public final class RustGameController implements IGameController {
+
+    private final RustClient client;
+    private final YieldController yieldController = new YieldController(null);
+    private final IMacroSystem macros = new NoOpMacroSystem();
+
+    public RustGameController(final RustClient client) {
+        this.client = client;
+    }
+
+    @Override
+    public YieldController getYieldController() {
+        return yieldController;
+    }
+
+    @Override
+    public void useMana(final byte color) {
+        sendAction(objectAction("UseMana", fields(
+                new String[]{"color"},
+                new JsonElement[]{new JsonPrimitive(color)}
+        )));
+    }
+
+    @Override
+    public void undoLastAction() {
+        sendAction(unitAction("UndoLastAction"));
+    }
+
+    @Override
+    public void selectPlayer(final PlayerView playerView, final ITriggerEvent triggerEvent) {
+        sendAction(objectAction("SelectPlayer", fields(
+                new String[]{"player"},
+                new JsonElement[]{new JsonPrimitive(playerView.getId())}
+        )));
+    }
+
+    @Override
+    public boolean selectCard(final CardView cardView, final List<CardView> otherCardViewsToSelect, final ITriggerEvent triggerEvent) {
+        JsonArray otherCards = new JsonArray();
+        if (otherCardViewsToSelect != null) {
+            for (CardView other : otherCardViewsToSelect) {
+                otherCards.add(other.getId());
+            }
+        }
+        sendAction(objectAction("SelectCard", fields(
+                new String[]{"card", "otherCards"},
+                new JsonElement[]{new JsonPrimitive(cardView.getId()), otherCards}
+        )));
+        return true;
+    }
+
+    @Override
+    public void selectButtonOk() {
+        sendAction(unitAction("Ok"));
+    }
+
+    @Override
+    public void selectButtonCancel() {
+        sendAction(unitAction("Cancel"));
+    }
+
+    @Override
+    public void selectAbility(final SpellAbilityView sa) {
+        sendAction(objectAction("SelectAbility", fields(
+                new String[]{"ability"},
+                new JsonElement[]{new JsonPrimitive(sa.getId())}
+        )));
+    }
+
+    @Override
+    public void selectStackItem(final StackItemView item) {
+        sendAction(objectAction("SelectStackItem", fields(
+                new String[]{"item"},
+                new JsonElement[]{new JsonPrimitive(item.getId())}
+        )));
+    }
+
+    @Override
+    public void nextGameDecision(final NextGameDecision decision) {
+        sendAction(objectAction("NextGameDecision", fields(
+                new String[]{"decision"},
+                new JsonElement[]{new JsonPrimitive(decision.name())}
+        )));
+    }
+
+    @Override
+    public boolean mayLookAtAllCards() {
+        return false;
+    }
+
+    @Override
+    public String getActivateDescription(final CardView card) {
+        return null;
+    }
+
+    @Override
+    public void concede() {
+        sendAction(unitAction("Concede"));
+    }
+
+    @Override
+    public void drawOfferAction(final DrawOfferMessage.Action action) {
+        sendAction(objectAction("DrawOffer", fields(
+                new String[]{"action"},
+                new JsonElement[]{new JsonPrimitive(action.name())}
+        )));
+    }
+
+    @Override
+    public IDevModeCheats cheat() {
+        return IDevModeCheats.NO_CHEAT;
+    }
+
+    @Override
+    public boolean canPlayUnlimitedLands() {
+        return false;
+    }
+
+    @Override
+    public void alphaStrike() {
+        sendAction(unitAction("AlphaStrike"));
+    }
+
+    @Override
+    public void reorderHand(final CardView card, final int index) {
+        sendAction(objectAction("ReorderHand", fields(
+                new String[]{"card", "index"},
+                new JsonElement[]{new JsonPrimitive(card.getId()), new JsonPrimitive(index)}
+        )));
+    }
+
+    @Override
+    public void requestResync() {
+    }
+
+    @Override
+    public void setShouldAutoYield(final String key, final boolean autoYield, final boolean isAbilityScope) {
+        String storageKey = yieldController.setShouldAutoYield(key, autoYield, isAbilityScope);
+        sendYieldUpdateToServer(new YieldUpdate.CardAutoYield(storageKey, autoYield));
+    }
+
+    @Override
+    public void setDisableAutoYields(final boolean disable) {
+        yieldController.setDisableAutoYields(disable);
+        sendYieldUpdateToServer(new YieldUpdate.SetDisableYields(disable));
+    }
+
+    @Override
+    public void setTriggerDecision(final String key, final AutoYieldStore.TriggerDecision decision, final boolean isAbilityScope) {
+        String storageKey = yieldController.setTriggerDecision(key, decision, isAbilityScope);
+        sendYieldUpdateToServer(new YieldUpdate.TriggerDecision(storageKey, decision));
+    }
+
+    @Override
+    public void setDisableAutoTriggers(final boolean disable) {
+        yieldController.setDisableAutoTriggers(disable);
+        sendYieldUpdateToServer(new YieldUpdate.SetDisableTriggers(disable));
+    }
+
+    @Override
+    public void applyYieldUpdate(final YieldUpdate update) {
+        yieldController.apply(update);
+    }
+
+    @Override
+    public void sendYieldUpdate(final YieldUpdate update) {
+        applyYieldUpdate(update);
+        sendYieldUpdateToServer(update);
+    }
+
+    @Override
+    public void setYieldPref(final FPref pref, final String value) {
+        sendYieldUpdateToServer(new YieldUpdate.SetYieldPref(pref, value));
+    }
+
+    @Override
+    public IMacroSystem macros() {
+        return macros;
+    }
+
+    private void sendAction(final JsonElement action) {
+        client.sendAction(action);
+    }
+
+    private void sendYieldUpdateToServer(final YieldUpdate update) {
+        sendAction(objectAction("Yield", fields(
+                new String[]{"update"},
+                new JsonElement[]{yieldActionPayload(update)}
+        )));
+    }
+
+    private static JsonElement yieldActionPayload(final YieldUpdate update) {
+        if (update instanceof YieldUpdate.SetMarker marker) {
+            return fields(
+                    new String[]{"SetMarker"},
+                    new JsonElement[]{fields(
+                            new String[]{"phaseOwner", "phase", "atOrPastAtClick"},
+                            new JsonElement[]{
+                                    new JsonPrimitive(marker.phaseOwner().getId()),
+                                    new JsonPrimitive(marker.phase().name()),
+                                    new JsonPrimitive(marker.atOrPastAtClick())
+                            }
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.ClearMarker marker) {
+            return fields(
+                    new String[]{"ClearMarker"},
+                    new JsonElement[]{fields(
+                            new String[]{"player"},
+                            new JsonElement[]{new JsonPrimitive(marker.player().getId())}
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.StackYield yield) {
+            return fields(
+                    new String[]{"StackYield"},
+                    new JsonElement[]{fields(
+                            new String[]{"player", "active", "respectsInterrupts"},
+                            new JsonElement[]{
+                                    new JsonPrimitive(yield.player().getId()),
+                                    new JsonPrimitive(yield.active()),
+                                    new JsonPrimitive(yield.respectsInterrupts())
+                            }
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.SetAutoPassUntilEndOfTurn update1) {
+            return fields(
+                    new String[]{"SetAutoPassUntilEndOfTurn"},
+                    new JsonElement[]{fields(
+                            new String[]{"player", "active"},
+                            new JsonElement[]{
+                                    new JsonPrimitive(update1.player().getId()),
+                                    new JsonPrimitive(update1.active())
+                            }
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.CardAutoYield yield) {
+            return fields(
+                    new String[]{"CardAutoYield"},
+                    new JsonElement[]{fields(
+                            new String[]{"cardKey", "active"},
+                            new JsonElement[]{
+                                    new JsonPrimitive(yield.cardKey()),
+                                    new JsonPrimitive(yield.active())
+                            }
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.TriggerDecision decision) {
+            return fields(
+                    new String[]{"TriggerDecision"},
+                    new JsonElement[]{fields(
+                            new String[]{"storageKey", "decision"},
+                            new JsonElement[]{
+                                    new JsonPrimitive(decision.storageKey()),
+                                    new JsonPrimitive(decision.decision().name())
+                            }
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.SetDisableYields update1) {
+            return fields(
+                    new String[]{"SetDisableYields"},
+                    new JsonElement[]{fields(
+                            new String[]{"disabled"},
+                            new JsonElement[]{new JsonPrimitive(update1.disabled())}
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.SetDisableTriggers update1) {
+            return fields(
+                    new String[]{"SetDisableTriggers"},
+                    new JsonElement[]{fields(
+                            new String[]{"disabled"},
+                            new JsonElement[]{new JsonPrimitive(update1.disabled())}
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.SkipPhase skipPhase) {
+            return fields(
+                    new String[]{"SkipPhase"},
+                    new JsonElement[]{fields(
+                            new String[]{"turnPlayer", "phase", "skip"},
+                            new JsonElement[]{
+                                    new JsonPrimitive(skipPhase.turnPlayer().getId()),
+                                    new JsonPrimitive(skipPhase.phase().name()),
+                                    new JsonPrimitive(skipPhase.skip())
+                            }
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.SetYieldPref pref) {
+            return fields(
+                    new String[]{"SetYieldPref"},
+                    new JsonElement[]{fields(
+                            new String[]{"pref", "value"},
+                            new JsonElement[]{
+                                    new JsonPrimitive(pref.pref().name()),
+                                    new JsonPrimitive(pref.value())
+                            }
+                    )}
+            );
+        }
+        if (update instanceof YieldUpdate.SeedFromClient seed) {
+            return fields(
+                    new String[]{"SeedFromClient"},
+                    new JsonElement[]{fields(
+                            new String[]{"snapshot"},
+                            new JsonElement[]{yieldStateSnapshot(seed.snapshot())}
+                    )}
+            );
+        }
+        return new JsonPrimitive("ClearAbilityOrders");
+    }
+
+    private static JsonObject yieldStateSnapshot(final YieldStateSnapshot snapshot) {
+        JsonObject result = new JsonObject();
+        result.add("cardYields", stringArray(snapshot.cardYields()));
+        result.add("abilityYields", stringArray(snapshot.abilityYields()));
+        result.add("cardTriggerDecisions", triggerDecisionMap(snapshot.cardTriggerDecisions()));
+        result.add("abilityTriggerDecisions", triggerDecisionMap(snapshot.abilityTriggerDecisions()));
+        result.addProperty("autoYieldsDisabled", snapshot.autoYieldsDisabled());
+        result.addProperty("autoTriggersDisabled", snapshot.autoTriggersDisabled());
+
+        JsonObject skipPhases = new JsonObject();
+        for (Map.Entry<PlayerView, EnumSet<PhaseType>> entry : snapshot.skipPhases().entrySet()) {
+            skipPhases.add(String.valueOf(entry.getKey().getId()), stringArray(entry.getValue().stream().map(PhaseType::name).toList()));
+        }
+        result.add("skipPhases", skipPhases);
+
+        JsonObject prefOverrides = new JsonObject();
+        for (Map.Entry<FPref, String> entry : snapshot.prefOverrides().entrySet()) {
+            prefOverrides.addProperty(entry.getKey().name(), entry.getValue());
+        }
+        result.add("prefOverrides", prefOverrides);
+        return result;
+    }
+
+    private static JsonArray stringArray(final Iterable<String> values) {
+        JsonArray array = new JsonArray();
+        for (String value : values) {
+            array.add(value);
+        }
+        return array;
+    }
+
+    private static JsonObject triggerDecisionMap(final Map<String, AutoYieldStore.TriggerDecision> values) {
+        JsonObject result = new JsonObject();
+        for (Map.Entry<String, AutoYieldStore.TriggerDecision> entry : values.entrySet()) {
+            result.addProperty(entry.getKey(), entry.getValue().name());
+        }
+        return result;
+    }
+
+    private static JsonElement unitAction(final String name) {
+        return new JsonPrimitive(name);
+    }
+
+    private static JsonObject objectAction(final String variant, final JsonObject fields) {
+        JsonObject action = new JsonObject();
+        action.add(variant, fields);
+        return action;
+    }
+
+    private static JsonObject fields(final String[] names, final JsonElement[] values) {
+        JsonObject object = new JsonObject();
+        for (int i = 0; i < names.length; i++) {
+            object.add(names[i], values[i]);
+        }
+        return object;
+    }
+
+    private static final class NoOpMacroSystem implements IMacroSystem {
+
+        @Override
+        public void addRememberedAction(final PlayerAction action) {
+        }
+
+        @Override
+        public void setRememberedActions() {
+        }
+
+        @Override
+        public void nextRememberedAction() {
+        }
+
+        @Override
+        public String playbackText() {
+            return null;
+        }
+    }
+}

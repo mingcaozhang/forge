@@ -27,6 +27,7 @@ import forge.game.staticability.StaticAbilityLayer;
 import forge.game.zone.MagicStack;
 import forge.trackable.TrackableObject;
 import forge.trackable.TrackableProperty;
+import forge.trackable.Tracker;
 import forge.util.collect.FCollection;
 import forge.util.collect.FCollectionView;
 
@@ -48,6 +49,18 @@ public class GameView extends TrackableObject {
         set(TrackableProperty.IsCommander, rules.hasCommander());
         set(TrackableProperty.GameType, rules.getGameType());
         set(TrackableProperty.PoisonCountersToLose, rules.getPoisonCountersToLose());
+    }
+
+    public static GameView forNetwork(final int id, final Tracker tracker) {
+        final GameView view = new GameView(id, tracker);
+        view.initGameLog();
+        return view;
+    }
+
+    private GameView(final int id, final Tracker tracker) {
+        super(id, tracker);
+        game = null;
+        match = null;
     }
 
     public Match getMatch() {
