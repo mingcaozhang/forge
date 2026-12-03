@@ -7,6 +7,7 @@ import forge.gui.FThreads;
 import forge.gui.interfaces.IGuiGame;
 import forge.trackable.TrackableCollection;
 import forge.trackable.TrackableProperty;
+import forge.trackable.TrackableTypes;
 import forge.trackable.Tracker;
 
 import java.io.IOException;
@@ -23,6 +24,9 @@ import java.util.List;
  * screen is closed and the lobby is notified.
  */
 public final class RustGameLauncher implements AutoCloseable {
+
+    private static final int HUMAN_SEAT = 0;
+    private static final int AI_SEAT = 1;
 
     private final IGuiGame gui;
     private final RustClient client;
@@ -78,6 +82,7 @@ public final class RustGameLauncher implements AutoCloseable {
         session.applyLine(line);
         if (session.getGameView() != null) {
             openViewIfNeeded(humanName);
+            session.surfacePrompt();
         }
     }
 
@@ -88,20 +93,31 @@ public final class RustGameLauncher implements AutoCloseable {
         viewOpened = true;
         final GameView gameView = session.getGameView();
         final Tracker tracker = session.getTracker();
-        final PlayerView human = player(1, humanName, false, tracker);
-        final PlayerView ai = player(2, "AI", true, tracker);
+        final PlayerView human = ensurePlayer(tracker, HUMAN_SEAT, humanName, false);
+        final PlayerView ai = ensurePlayer(tracker, AI_SEAT, "AI", true);
         gameView.set(TrackableProperty.Players, new TrackableCollection<>(List.of(human, ai)));
         gui.setOriginalGameController(human, controller);
         gui.openView(new TrackableCollection<>(human));
+        controller.setOnActionSent(session::clearPromptUi);
     }
 
-    private static PlayerView player(final int id, final String name, final boolean isAI, final Tracker tracker) {
-        final PlayerView view = new PlayerView(id, tracker);
+    /**
+     * Returns the seat's {@link PlayerView} from the tracker (created by the
+     * snapshot's apply path), or creates and registers a minimal one when the
+     * server did not emit it (defensive; keeps the view openable for minimal
+     * snapshots used in tests).
+     */
+    private static PlayerView ensurePlayer(final Tracker tracker, final int id, final String name, final boolean isAI) {
+        PlayerView view = tracker.getObj(TrackableTypes.PlayerViewType, id);
+        if (view == null) {
+            view = new PlayerView(id, tracker);
+            tracker.putObj(TrackableTypes.PlayerViewType, id, view);
+            view.set(TrackableProperty.Life, 40);
+            view.set(TrackableProperty.Hand, new TrackableCollection<CardView>());
+        }
         view.set(TrackableProperty.Name, name);
         view.set(TrackableProperty.LobbyPlayerName, name);
         view.set(TrackableProperty.IsAI, isAI);
-        view.set(TrackableProperty.Life, 40);
-        view.set(TrackableProperty.Hand, new TrackableCollection<CardView>());
         return view;
     }
 

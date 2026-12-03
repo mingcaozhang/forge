@@ -31,9 +31,14 @@ public final class RustGameController implements IGameController {
     private final RustClient client;
     private final YieldController yieldController = new YieldController(null);
     private final IMacroSystem macros = new NoOpMacroSystem();
+    private volatile Runnable onActionSent;
 
     public RustGameController(final RustClient client) {
         this.client = client;
+    }
+
+    void setOnActionSent(final Runnable onActionSent) {
+        this.onActionSent = onActionSent;
     }
 
     @Override
@@ -208,6 +213,10 @@ public final class RustGameController implements IGameController {
 
     private void sendAction(final JsonElement action) {
         client.sendAction(action);
+        final Runnable hook = onActionSent;
+        if (hook != null) {
+            hook.run();
+        }
     }
 
     private void sendYieldUpdateToServer(final YieldUpdate update) {

@@ -3,6 +3,7 @@ package forge.gamemodes.net.rust;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import forge.game.phase.PhaseType;
+import forge.game.zone.ZoneType;
 import forge.gamemodes.net.DeltaPacket;
 import forge.trackable.TrackableProperty;
 import forge.trackable.TrackableTypes;
@@ -86,6 +87,13 @@ final class RustStateDecoder {
         if (property == TrackableProperty.Phase && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
             try {
                 return PhaseType.valueOf(value.getAsString());
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        if (property == TrackableProperty.Zone && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
+            try {
+                return ZoneType.valueOf(value.getAsString());
             } catch (IllegalArgumentException e) {
                 return null;
             }
