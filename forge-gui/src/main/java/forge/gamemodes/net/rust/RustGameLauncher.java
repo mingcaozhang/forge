@@ -68,7 +68,7 @@ public final class RustGameLauncher implements AutoCloseable {
             while (!stopped) {
                 final RustJsonLines.RustLine line = session.readLine();
                 FThreads.invokeInEdtNowOrLater(() -> applyLine(line, humanName));
-                if (session.getOutcome() != null || session.getError() != null) {
+                if ("outcome".equals(line.type()) || "error".equals(line.type())) {
                     break;
                 }
             }
