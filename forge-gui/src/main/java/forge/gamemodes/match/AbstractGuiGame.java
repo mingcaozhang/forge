@@ -1144,6 +1144,11 @@ public abstract class AbstractGuiGame implements IGuiGame, IMayViewCards, IHasFo
             // Non-CardView types: clear and reuse (PlayerView identity must be preserved
             // for GUI player matching; other types are rarely replaced).
             existing.getProps().clear();
+            if (existing instanceof PlayerView) {
+                // clear() wipes the constructor-initialized Mana map; restore it so
+                // mana-pool readers don't NPE when a snapshot omits the Mana property.
+                existing.set(TrackableProperty.Mana, new HashMap<Byte, Integer>());
+            }
             netLog.trace("[DeltaSync] {} ID={} already exists (replaced), cleared stale props",
                     typeName, objectId);
             return existing;
