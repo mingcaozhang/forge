@@ -2,22 +2,37 @@ package forge.gamemodes.net.rust;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import forge.StaticData;
 import forge.game.GameView;
 import forge.game.card.CardView;
 import forge.game.player.PlayerView;
 import forge.gamemodes.match.Selection;
 import forge.gamemodes.net.DeltaPacket;
 import forge.gui.interfaces.IGuiGame;
+import forge.item.PaperCard;
 import forge.trackable.Tracker;
+import forge.trackable.TrackableProperty;
 import forge.trackable.TrackableTypes;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class RustGameSession implements AutoCloseable {
 
     private static final int HUMAN_SEAT = 0;
+
+    /**
+     * Golden-rig names that have no real Forge card of the same name and must be
+     * remapped before an image lookup. Real mode sends real card names directly,
+     * so anything not listed here is resolved as-is.
+     */
+    private static final Map<String, String> RIG_TO_REAL_CARD = Map.of(
+            "Baseline Bear", "Grizzly Bears"
+    );
+    private static final Map<String, String> REAL_IMAGE_KEY_CACHE = new ConcurrentHashMap<>();
 
     private final RustClient client;
     private final IGuiGame gui;
@@ -100,6 +115,7 @@ public final class RustGameSession implements AutoCloseable {
             gui.setGameView(gameView);
         }
         DeltaPacket packet = RustStateDecoder.decodeSnapshot(payload);
+        applyRealCardIdentity(packet);
         gui.applyDelta(packet);
         lastSequence = packet.getSequenceNumber();
         pendingPrompt = extractPrompt(payload);
@@ -113,6 +129,7 @@ public final class RustGameSession implements AutoCloseable {
             throw RustProtocolException.invalidLine(payload.toString());
         }
         DeltaPacket packet = RustStateDecoder.decodeDelta(payload);
+        applyRealCardIdentity(packet);
         gui.applyDelta(packet);
         lastSequence = packet.getSequenceNumber();
         pendingPrompt = null;
@@ -184,6 +201,53 @@ public final class RustGameSession implements AutoCloseable {
     private static JsonObject extractPrompt(final JsonObject payload) {
         final JsonElement el = payload.get("prompt");
         return (el == null || el.isJsonNull()) ? null : el.getAsJsonObject();
+    }
+
+    /**
+     * Replaces the generic {@code "card"} image key with the real Forge image key
+     * before the delta reaches the tracker, so card panels render actual art.
+     * Real mode sends real card names, which resolve directly; the golden rig's
+     * synthetic names are remapped via {@link #RIG_TO_REAL_CARD} first. Only acts
+     * on the {@code Original} card-state objects that carry a
+     * {@link TrackableProperty#Name}.
+     */
+    private void applyRealCardIdentity(final DeltaPacket packet) {
+        for (Map<Integer, Map<TrackableProperty, Object>> objects :
+                List.of(packet.getNewObjects(), packet.getObjectDeltas())) {
+            for (Map<TrackableProperty, Object> props : objects.values()) {
+                final Object name = props.get(TrackableProperty.Name);
+                if (!(name instanceof String cardName)) {
+                    continue;
+                }
+                final String realName = RIG_TO_REAL_CARD.getOrDefault(cardName, cardName);
+                final String imageKey = realImageKey(realName);
+                if (imageKey != null) {
+                    props.put(TrackableProperty.ImageKey, imageKey);
+                }
+            }
+        }
+    }
+
+    /** Resolves a real Forge card's image key once, caching the result. */
+    private static String realImageKey(final String realName) {
+        final String cached = REAL_IMAGE_KEY_CACHE.get(realName);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            final PaperCard pc = StaticData.instance().getOrLoadCard(realName, null, 0, false);
+            if (pc == null) {
+                return null;
+            }
+            final String imageKey = pc.getImageKey(false);
+            if (imageKey == null || imageKey.isEmpty()) {
+                return null;
+            }
+            REAL_IMAGE_KEY_CACHE.put(realName, imageKey);
+            return imageKey;
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     @Override
