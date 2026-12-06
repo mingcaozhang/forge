@@ -1,5 +1,6 @@
 package forge.baseline.parity;
 
+import forge.CardStorageReader;
 import forge.LobbyPlayer;
 import forge.ai.LobbyPlayerAi;
 import forge.baseline.action.BaselineAction;
@@ -12,6 +13,7 @@ import forge.baseline.golden.GoldenTrace;
 import forge.baseline.state.BaselineSnapshot;
 import forge.baseline.trajectory.ActionPolicy;
 import forge.deck.Deck;
+import forge.StaticData;
 import forge.game.GameOutcome;
 import forge.game.player.PlayerOutcome;
 import forge.game.player.RegisteredPlayer;
@@ -147,6 +149,7 @@ public final class ParityRunner {
 
         Path resDir = resolveResDir(options);
         initLocalizer(resDir);
+        bootstrapStaticData(resDir);
 
         List<Deck> decks = new ArrayList<>(options.deckSpecs().size());
         List<String> names = new ArrayList<>(options.deckSpecs().size());
@@ -401,6 +404,40 @@ public final class ParityRunner {
                 resDir.resolve("languages").toString());
         Localizer.getInstance().initialize("en-US", langDir);
         Lang.createInstance("en-US");
+    }
+
+    /**
+     * Loads the full card + token database so real-deck matches (cards that
+     * create tokens, resolve enchantments, generate copies, etc.) resolve
+     * correctly. {@link BaselineEngine#start()} otherwise bootstraps a minimal,
+     * token-free {@link StaticData} for the golden rig (cards come from the
+     * decks' inline scripts); this must run first so that fuller instance is
+     * what the engine reuses. Idempotent: a no-op once a token-aware instance
+     * exists (for example after a prior run in the same JVM).
+     */
+    private static void bootstrapStaticData(Path resDir) {
+        StaticData current = StaticData.instance();
+        if (current != null && current.getAllTokens() != null) {
+            return;
+        }
+        synchronized (StaticData.class) {
+            current = StaticData.instance();
+            if (current != null && current.getAllTokens() != null) {
+                return;
+            }
+            // ForgeConstants reads the GUI interface's assets dir during class
+            // init, so a headless interface must be registered (and the assets
+            // dir pointed at the real res root) before building the DB.
+            System.setProperty("forge.assets.dir",
+                    resDir.getParent() != null ? resDir.getParent().toString() + "/" : "");
+            new HeadlessGuiBase();
+            String res = resDir.toString();
+            CardStorageReader cards = new CardStorageReader(res + "/cardsfolder", null, true);
+            CardStorageReader tokens = new CardStorageReader(res + "/tokenscripts", null, false);
+            new StaticData(cards, tokens, null, null, res + "/editions", res + "/custom/editions",
+                    res + "/blockdata", res + "/setlookup", "Latest Art All Editions",
+                    true, false, false, false);
+        }
     }
 
     private static List<String> readActionTokens(Path file) {
