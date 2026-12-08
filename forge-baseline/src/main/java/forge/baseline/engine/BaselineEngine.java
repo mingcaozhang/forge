@@ -17,10 +17,14 @@ import forge.game.GameRules;
 import forge.game.GameType;
 import forge.game.GameView;
 import forge.game.Match;
+import forge.game.ability.AbilityKey;
+import forge.game.card.Card;
 import forge.game.event.GameEvent;
 import forge.game.event.GameEventPlayerPriority;
 import forge.game.event.GameEventTurnEnded;
+import forge.game.player.Player;
 import forge.game.player.RegisteredPlayer;
+import forge.game.zone.ZoneType;
 import forge.gamemodes.net.DeltaPacket;
 import forge.gamemodes.net.server.DeltaSyncManager;
 import forge.util.FileSection;
@@ -115,6 +119,13 @@ public final class BaselineEngine {
     private volatile Throwable failure;
     private volatile boolean gameOver;
     private boolean started;
+    /**
+     * The Phase 40.2.2 sweep target: when set, the card with this name is moved
+     * from player 0's library into its hand at the start-game hook (after the
+     * opening hand is fixed), so the {@code sweep} policy can cast it without
+     * first drawing it. {@code null} (the default) disables the rig.
+     */
+    private String sweepTargetName;
 
     private final Collector eventCollector = new Collector();
 
@@ -122,6 +133,15 @@ public final class BaselineEngine {
         this.seed = seed;
         this.decks = List.copyOf(decks);
         this.players = List.copyOf(players);
+    }
+
+    /**
+     * Enables the sweep hand rig: the card named {@code target} is moved from
+     * player 0's library into its hand at the start-game hook. Must be called
+     * before {@link #start()}.
+     */
+    public void setSweepTarget(String target) {
+        this.sweepTargetName = target;
     }
 
     /**
@@ -244,6 +264,7 @@ public final class BaselineEngine {
      * zone setup.
      */
     private void emitInitialSnapshot() {
+        rigSweepTarget();
         sync = new DeltaSyncManager();
         // Prime walk: registers every object and clears its dirty bits. The
         // full-graph packet it returns is discarded — the snapshot below carries
@@ -251,6 +272,31 @@ public final class BaselineEngine {
         sync.collectDeltas(game.getView());
         snapshot = new BaselineSnapshot(sync.getCurrentSequence(), game.getView());
         emit(snapshot);
+    }
+
+    /**
+     * The Phase 40.2.2 sweep hand rig: when a sweep target is set, move the
+     * matching card from player 0's library into its hand (a no-op once it is
+     * already in hand). Runs on the game thread at the start-game hook, after
+     * the opening hand is fixed and before the first turn's phases, so both the
+     * Java engine and the Rust {@code LiveEngine} rig see the same hand/library
+     * split before the first prompt.
+     */
+    private void rigSweepTarget() {
+        if (sweepTargetName == null || game == null || game.getPlayers().isEmpty()) {
+            return;
+        }
+        Player me = game.getPlayers().get(0);
+        Card target = null;
+        for (Card card : me.getCardsIn(ZoneType.Library)) {
+            if (sweepTargetName.equals(card.getName())) {
+                target = card;
+                break;
+            }
+        }
+        if (target != null) {
+            game.getAction().moveTo(ZoneType.Hand, target, null, AbilityKey.newMap());
+        }
     }
 
     /** Enqueues an action for the scripted player's next decision. Thread-safe. */

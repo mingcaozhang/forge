@@ -80,7 +80,8 @@ public final class ParityRunner {
             Path resDir,
             long timeoutMillis,
             boolean aiVsAi,
-            int promptCap) {
+            int promptCap,
+            String sweepTarget) {
 
         public ParityOptions {
             deckSpecs = List.copyOf(deckSpecs);
@@ -90,7 +91,7 @@ public final class ParityRunner {
         public static ParityOptions of(long seed, List<Path> deckSpecs, Path actionsFile,
                                        String policyName, boolean fullState) {
             return new ParityOptions(seed, deckSpecs, actionsFile, policyName,
-                    fullState, null, DEFAULT_TIMEOUT_MILLIS, false, DEFAULT_AI_PROMPT_CAP);
+                    fullState, null, DEFAULT_TIMEOUT_MILLIS, false, DEFAULT_AI_PROMPT_CAP, null);
         }
     }
 
@@ -189,6 +190,9 @@ public final class ParityRunner {
         }
 
         BaselineEngine engine = new BaselineEngine(options.seed(), decks, players);
+        if (options.sweepTarget() != null) {
+            engine.setSweepTarget(options.sweepTarget());
+        }
         engine.start();
         long deadline = System.currentTimeMillis() + options.timeoutMillis();
         try {
@@ -307,6 +311,7 @@ public final class ParityRunner {
         Path out = null;
         boolean aiVsAi = false;
         int promptCap = DEFAULT_AI_PROMPT_CAP;
+        String sweepTarget = null;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -322,6 +327,7 @@ public final class ParityRunner {
                 case "--out" -> out = Path.of(value(args, ++i, arg));
                 case "--ai" -> aiVsAi = true;
                 case "--prompt-cap" -> promptCap = (int) parseLong(value(args, ++i, arg));
+                case "--sweep-target" -> sweepTarget = value(args, ++i, arg);
                 case "--help", "-h" -> {
                     printUsage();
                     return;
@@ -359,7 +365,7 @@ public final class ParityRunner {
         ParityReport report;
         try {
             report = run(new ParityOptions(seed, deckSpecs, actionsFile, policyName,
-                    fullState, resDir, timeoutMillis, aiVsAi, promptCap));
+                    fullState, resDir, timeoutMillis, aiVsAi, promptCap, sweepTarget));
         } catch (ParityException e) {
             System.err.println("parity run failed: " + e.getMessage());
             if (e.getCause() != null) {

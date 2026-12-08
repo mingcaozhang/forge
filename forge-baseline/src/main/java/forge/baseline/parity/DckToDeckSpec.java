@@ -133,6 +133,47 @@ public final class DckToDeckSpec {
         Files.writeString(out, sb.toString(), StandardCharsets.UTF_8);
     }
 
+    /**
+     * Builds an inline-card-script deck spec from card-name/count maps. Used by
+     * the Phase 40.2.2 sweep harness to synthesize the deterministic sweep
+     * decks. The {@code main} section is emitted grouped by name and sorted
+     * case-insensitively, so the Java file order equals the Rust
+     * {@code RealDeck::load} sorted order and the pre-shuffle libraries match.
+     */
+    public static String buildDeckspec(Path cardsDir, String playerName,
+                                       Map<String, Integer> commander, Map<String, Integer> main)
+            throws IOException {
+        Map<String, Path> cardScripts = indexCardScripts(cardsDir);
+        List<String> commanderLines = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : sortedByCaseInsensitiveName(commander)) {
+            appendEntry(commanderLines, entry.getValue(), scriptFor(cardScripts, entry.getKey()));
+        }
+        List<String> mainLines = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : sortedByCaseInsensitiveName(main)) {
+            appendEntry(mainLines, entry.getValue(), scriptFor(cardScripts, entry.getKey()));
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("version=1\n");
+        sb.append("name=").append(playerName).append('\n');
+        appendSection(sb, "Commander", commanderLines);
+        appendSection(sb, "Main", mainLines);
+        return sb.toString();
+    }
+
+    private static List<Map.Entry<String, Integer>> sortedByCaseInsensitiveName(Map<String, Integer> cards) {
+        List<Map.Entry<String, Integer>> entries = new ArrayList<>(cards.entrySet());
+        entries.sort(Map.Entry.comparingByKey(String.CASE_INSENSITIVE_ORDER));
+        return entries;
+    }
+
+    private static List<String> scriptFor(Map<String, Path> cardScripts, String name) throws IOException {
+        Path scriptPath = cardScripts.get(name);
+        if (scriptPath == null) {
+            throw new ParityException("cannot find a card script for: " + name);
+        }
+        return readScript(scriptPath);
+    }
+
     private static Map<String, Path> indexCardScripts(Path cardsDir) throws IOException {
         Map<String, Path> byName = new HashMap<>();
         try (Stream<Path> stream = Files.walk(cardsDir)) {

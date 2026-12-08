@@ -5,11 +5,13 @@ import forge.ai.PlayerControllerAi;
 import forge.baseline.action.BaselineAction;
 import forge.baseline.state.BaselinePrompt;
 import forge.game.Game;
+import forge.game.GameEntity;
 import forge.game.card.Card;
 import forge.game.card.CardView;
 import forge.game.player.Player;
 import forge.game.spellability.SpellAbility;
 import forge.game.spellability.SpellAbilityView;
+import forge.game.spellability.TargetRestrictions;
 import forge.game.zone.ZoneType;
 
 import java.util.ArrayList;
@@ -72,6 +74,91 @@ public class ScriptedPlayerController extends PlayerControllerAi {
         engine.emitPromptSnapshot(buildPassPriorityPrompt(candidates));
         BaselineAction action = engine.takeAction();
         return answerPassPriority(action, candidates);
+    }
+
+    /**
+     * Cast the chosen spell with a deterministic target pre-selected. Forge
+     * rejects a spell cast whose target count is not yet valid when no target
+     * prompt is supplied (ComputerUtil.handlePlayingSpellAbility →
+     * MagicStack.hasLegalTargeting → SpellAbility.isTargetNumberValid), so a
+     * targeted spell such as Lightning Bolt would loop forever on the
+     * pass-priority prompt. Choosing the target here lets the cast proceed and
+     * the engine resolves it on the following priority pass, exactly like a
+     * creature cast. The target lives only on the stack, which the canonical
+     * state does not include, so report hashes are unaffected.
+     */
+    @Override
+    public boolean playChosenSpellAbility(SpellAbility sa) {
+        chooseDeterministicTargets(sa);
+        return super.playChosenSpellAbility(sa);
+    }
+
+    /**
+     * Fills in a deterministic target for every targeted ability in the chain.
+     * The choice mirrors the Rust engine's auto-targeting: a spell that may
+     * target a player (ValidTgts Any/Player/Opponent) targets the opponent, and
+     * otherwise (or for the remaining slots) the strongest enemy creature,
+     * highest power then highest card id (the Rust strongest_creature tiebreak).
+     */
+    private void chooseDeterministicTargets(SpellAbility sa) {
+        for (SpellAbility ability = sa; ability != null; ability = ability.getSubAbility()) {
+            if (!ability.usesTargeting()) {
+                continue;
+            }
+            TargetRestrictions restrictions = ability.getTargetRestrictions();
+            int needed = restrictions.getMinTargets(ability.getHostCard(), ability);
+            if (needed <= 0) {
+                continue;
+            }
+            ability.getTargets().addAll(deterministicTargets(ability, restrictions, needed));
+        }
+    }
+
+    /** The deterministic targets for one targeted ability, in cast order. */
+    private List<GameEntity> deterministicTargets(SpellAbility ability, TargetRestrictions restrictions,
+            int needed) {
+        Player activator = ability.getActivatingPlayer() != null ? ability.getActivatingPlayer() : getPlayer();
+        Player opponent = firstOpponent(activator);
+        List<GameEntity> candidates = restrictions.getAllCandidates(ability);
+        List<GameEntity> chosen = new ArrayList<>();
+        if (restrictions.canTgtPlayer() && opponent != null && candidates.contains(opponent)) {
+            chosen.add(opponent);
+        }
+        List<Card> enemyCreatures = new ArrayList<>();
+        for (GameEntity candidate : candidates) {
+            if (candidate instanceof Card card && card.isCreature() && card.getController() != activator
+                    && !chosen.contains(card)) {
+                enemyCreatures.add(card);
+            }
+        }
+        enemyCreatures.sort(Comparator
+                .comparing((Card card) -> card.getCurrentPower(), Comparator.reverseOrder())
+                .thenComparing(Card::getId, Comparator.reverseOrder()));
+        for (Card card : enemyCreatures) {
+            if (chosen.size() >= needed) {
+                break;
+            }
+            chosen.add(card);
+        }
+        for (GameEntity candidate : candidates) {
+            if (chosen.size() >= needed) {
+                break;
+            }
+            if (!chosen.contains(candidate)) {
+                chosen.add(candidate);
+            }
+        }
+        return chosen;
+    }
+
+    /** The other player in a two-player game, or null when there is none. */
+    private Player firstOpponent(Player player) {
+        for (Player other : player.getGame().getPlayers()) {
+            if (other != player) {
+                return other;
+            }
+        }
+        return null;
     }
 
     /**

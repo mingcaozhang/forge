@@ -148,7 +148,7 @@ public final class LiveReportGenerator {
 
                         ParityReport report = ParityRunner.run(new ParityOptions(
                                 seed, pair, null, policy, true, resDir, timeoutMillis, false,
-                                DEFAULT_AI_PROMPT_CAP));
+                                DEFAULT_AI_PROMPT_CAP, null));
                         Files.writeString(entryDir.resolve("report.txt"), report.serialize());
                         System.out.println("wrote " + entryDir.resolve("report.txt")
                                 + " (" + report.steps().size() + " steps) " + report.outcome());
