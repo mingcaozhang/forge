@@ -14,6 +14,8 @@
 
 ### Phase 2: Direct Non-JVM Backend Port & Parity Harness (Unoptimized)
 
+> **Status (Active):** Active Rust backend tasks live in `forge-rs/MIGRATION_PLAN.md` (pre-migration cleanup in `forge-rs/REFACTOR_PLAN.md`); Java-side baseline, Swing UI, and parity corpus generation tasks remain in `forge/PLAN.md`.
+
 **Goal:** Port the single-player game/rules/AI engine into a new standalone repository (such as **Rust** for zero-GC predictability and strong memory/concurrency safety) with 100% functional parity—no optimizations or logic changes yet—wired up to the existing Swing UI.
 
 * **Scaffold New Backend Repo:** Create a dedicated standalone repository (e.g., Rust workspace) with clean internal boundaries for protocol/state types, card/deck data, rules state machine, AI, and server/IPC transport.

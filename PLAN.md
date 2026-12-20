@@ -3,7 +3,7 @@
 ## Context
 Per `REWRITE.md`: Phase 1 (decoupled JVM baseline) is **DONE** (Part 7); Phase 2 (direct non-JVM backend port + parity harness) is **ACTIVE** (Part 8). Pre-rewrite cleanup (Parts 1-6) trimmed the baseline to a **single-player Commander (EDH)** experience: no Brawl/Oathbreaker/Tiny Leaders/other variants, no online multiplayer.
 
-> Completed `- [x]` items are trimmed to their headline; the full per-increment detail lives in `PROGRESS.md` and in git history.
+> **Repo split:** Active Rust-backend (`forge-rs`) migration tasks from Phase 40 have been extracted into `forge-rs/MIGRATION_PLAN.md` so `opencode-loop` can execute and commit atomically inside `forge-rs`. `forge/PLAN.md` retains the historical record and Java-side/cross-repo tasks (`forge-baseline` corpus generation, Swing UI E2E). Completed `- [x]` items are trimmed to their headline; full per-increment detail lives in `PROGRESS.md` and git history.
 
 ## Confirmed Decisions (cleanup era, binding)
 1. Removed BOTH the interactive tutorial and the static `howto.txt` doc + its Help-menu entry.
