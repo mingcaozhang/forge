@@ -23,12 +23,15 @@ vocabulary the item title refers to: the `ApiType` effect dispatch.
   (Conventional Commits, `feat(live): …`, with a `Deferred:` paragraph and a `Tests:` line),
   then a single-line `docs:` commit in forge carrying this file + `PROGRESS.md`.
 - Work in **frequency order**, highest card count first. Never `git push`.
-- Gate every batch: RUSTGATE (`export FORGE_RS_FORGE_ROOT=/home/ming/Projects/forge` first),
-  GATE (`mvn test -pl forge-gui-desktop,forge-baseline -am … -T 1C`), LIVE-PARITY, 600000 ms
-  timeouts. `cargo fmt --all` before writing neuter probes.
+- Gate every batch: RUSTGATE (`export FORGE_RS_FORGE_ROOT=/home/ming/Projects/forge` first) and
+  LIVE-PARITY, 600000 ms timeouts; `cargo fmt --all` before writing neuter probes. Java GATE
+  (`mvn test -pl forge-gui-desktop,forge-baseline -am … -T 1C`) runs at **tier boundaries** and
+  whenever a batch touches something the Java side consumes — a forge-live-only change cannot
+  regress it, and LIVE-PARITY is the cross-language contract.
 - Prove non-vacuity with a neuter probe (mutate, expect failure, restore byte-for-byte in a
-  `finally:`) before committing.
-- Next verified-free test id **3014**, seed **400** (as of forge-rs `34825c7`).
+  `finally:`) before committing. A probe that breaks *nothing* means the arm is untested, not
+  that the code is right — add the discriminating test before moving on.
+- Next verified-free test id **3020**, seed **406** (as of forge-rs `b904eb3`).
 
 ## Batches (160, frequency order, 13497 card-instances)
 
@@ -36,7 +39,11 @@ vocabulary the item title refers to: the `ApiType` effect dispatch.
 
 - [ ] `Cleanup` — 3081 cards (e.g. `spelljack`) — *verify*: name seen in `state.rs:22`, no `ApiType::Cleanup` arm
 - [ ] `Counter` — 540 cards (e.g. `soulsworn_jury`) — *verify*: name seen in `ai.rs:325`, no `ApiType::Counter` arm
-- [ ] `Scry` — 455 cards (e.g. `stonebound_mentor`)
+- [x] `Scry` — 455 cards (e.g. `stonebound_mentor`) — forge-rs `b904eb3`: `ApiType::Scry` arm +
+  `RealCard::scry_triggers` + `queue_scry_triggers`. **PARTIAL**: no player choice (takes the
+  fixture split, keep-everything-on-top, so the library reorder is a no-op); the AI predicate
+  `ComputerUtil.scryWillMoveCardToBottomOfLibrary` is unported; `ReplacementType.Scry` and
+  `incScryThisTurn` are unported; `ScryNum$ X` (17 cards) scores 0. 6 tests, ids 3014-3019.
 - [ ] `ChooseCard` — 439 cards (e.g. `stinging_study`) — *verify*: name seen in `actions.rs:8032`, no `ApiType::ChooseCard` arm
 - [ ] `CopyPermanent` — 392 cards (e.g. `sun_blessed_guardian_furnace_blessed_conqueror`)
 - [ ] `RepeatEach` — 364 cards (e.g. `sivriss_nightmare_speaker`)
