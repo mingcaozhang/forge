@@ -3,8 +3,15 @@ package forge.gamemodes.net.rust;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import forge.StaticData;
+import forge.card.CardRules;
+import forge.card.CardTypeView;
+import forge.card.ColorSet;
+import forge.card.ICardFace;
+import forge.card.mana.ManaCost;
+import forge.game.GameType;
 import forge.game.GameView;
 import forge.game.card.CardView;
+import forge.game.phase.PhaseType;
 import forge.game.player.PlayerView;
 import forge.game.spellability.StackItemView;
 import forge.gamemodes.match.Selection;
@@ -34,7 +41,10 @@ public final class RustGameSession implements AutoCloseable {
     private static final Map<String, String> RIG_TO_REAL_CARD = Map.of(
             "Baseline Bear", "Grizzly Bears"
     );
-    private static final Map<String, String> REAL_IMAGE_KEY_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, CardMeta> REAL_CARD_META_CACHE = new ConcurrentHashMap<>();
+
+    private record CardMeta(String imageKey, CardTypeView type, ManaCost manaCost, ColorSet colors, String oracleText) {
+    }
 
     private final RustClient client;
     private final IGuiGame gui;
@@ -43,6 +53,12 @@ public final class RustGameSession implements AutoCloseable {
     private Tracker tracker;
     private GameView gameView;
     private long lastSequence = -1;
+    private String humanName = "You";
+    private String aiName = "AI";
+    private boolean viewOpened;
+    private int lastTurn = -1;
+    private PhaseType lastPhase;
+    private int lastActivePlayerId = -1;
     private String outcome;
     private String error;
     private JsonObject pendingPrompt;
@@ -60,6 +76,12 @@ public final class RustGameSession implements AutoCloseable {
 
     public void startMatch(final long seed, final String humanDeck, final String aiDeck,
                            final String humanName, final String aiName) {
+        if (humanName != null && !humanName.isEmpty()) {
+            this.humanName = humanName;
+        }
+        if (aiName != null && !aiName.isEmpty()) {
+            this.aiName = aiName;
+        }
         RustJsonLines.RustLine firstLine = client.readLine();
         if (!"hello".equals(firstLine.type())) {
             throw RustProtocolException.invalidLine(firstLine.type());
@@ -96,6 +118,34 @@ public final class RustGameSession implements AutoCloseable {
         applyLine(readLine());
     }
 
+    /** Marks the match screen open so subsequent snapshots/deltas drive turn & phase HUD chrome. */
+    public void notifyViewOpened() {
+        viewOpened = true;
+    }
+
+    /** Updates the turn header ("T:N [Commander]") and active phase pill when game state advances. */
+    public void syncMatchChrome() {
+        if (!viewOpened || gameView == null) {
+            return;
+        }
+        final int turn = gameView.getTurn();
+        final PhaseType phase = gameView.getPhase();
+        final PlayerView active = gameView.getPlayerTurn();
+        final int activeId = active != null ? active.getId() : -1;
+        final boolean turnChanged = turn != lastTurn || activeId != lastActivePlayerId;
+        final boolean phaseChanged = phase != lastPhase || activeId != lastActivePlayerId;
+        if (active != null && turnChanged) {
+            lastTurn = turn;
+            lastActivePlayerId = activeId;
+            gui.updateTurn(active);
+        }
+        if (phase != null && active != null && phaseChanged) {
+            lastPhase = phase;
+            lastActivePlayerId = activeId;
+            gui.updatePhase(false);
+        }
+    }
+
     public GameView getGameView() {
         return gameView;
     }
@@ -121,9 +171,12 @@ public final class RustGameSession implements AutoCloseable {
             int rootId = payload.get("gameView").getAsInt();
             tracker = new Tracker();
             gameView = GameView.forNetwork(rootId, tracker);
+            gameView.set(TrackableProperty.GameType, GameType.Commander);
+            gameView.set(TrackableProperty.IsCommander, true);
+            gameView.set(TrackableProperty.Title, humanName + " vs " + aiName);
             gui.setGameView(gameView);
         }
-        DeltaPacket packet = RustStateDecoder.decodeSnapshot(payload);
+        DeltaPacket packet = RustStateDecoder.decodeSnapshot(payload, tracker);
         applyRealCardIdentity(packet);
         gui.applyDelta(packet);
         lastSequence = packet.getSequenceNumber();
@@ -399,33 +452,99 @@ public final class RustGameSession implements AutoCloseable {
     }
 
     /**
-     * Replaces the generic {@code "card"} image key with the real Forge image key
-     * before the delta reaches the tracker, so card panels render actual art.
-     * Real mode sends real card names, which resolve directly; the golden rig's
-     * synthetic names are remapped via {@link #RIG_TO_REAL_CARD} first. Only acts
-     * on the {@code Original} card-state objects that carry a
-     * {@link TrackableProperty#Name}.
+     * Enriches decoded protocol objects before they reach the tracker:
+     * <ul>
+     *   <li>Replaces the generic {@code "card"} image key with the real Forge art key,
+     *       fills missing/empty {@code OracleName} (so {@code PlayArea} does not stack
+     *       unrelated permanents together under {@code ""}), and backfills card
+     *       {@code Type}/{@code ManaCost}/{@code Colors}/{@code OracleText} from
+     *       {@link StaticData} so battlefield rows, hand sorting, and Card Detail work.</li>
+     *   <li>Mirrors {@code Name} from a card's {@code Original} state onto its parent
+     *       {@code CardView} so {@code CardView.getName()} is populated.</li>
+     *   <li>Mirrors a player's initial {@code Command} zone into {@code Commander} when
+     *       unset so player avatars display the commander's artwork.</li>
+     * </ul>
      */
     private void applyRealCardIdentity(final DeltaPacket packet) {
-        for (Map<Integer, Map<TrackableProperty, Object>> objects :
-                List.of(packet.getNewObjects(), packet.getObjectDeltas())) {
-            for (Map<TrackableProperty, Object> props : objects.values()) {
+        final Map<Integer, Map<TrackableProperty, Object>> newObjs = packet.getNewObjects();
+        final Map<Integer, Map<TrackableProperty, Object>> deltaObjs = packet.getObjectDeltas();
+        for (Map<Integer, Map<TrackableProperty, Object>> objects : List.of(newObjs, deltaObjs)) {
+            for (Map.Entry<Integer, Map<TrackableProperty, Object>> entry : objects.entrySet()) {
+                final int deltaKey = entry.getKey();
+                final int objectType = DeltaPacket.getTypeFromDeltaKey(deltaKey);
+                final Map<TrackableProperty, Object> props = entry.getValue();
+
+                if (objectType == DeltaPacket.TYPE_PLAYER_VIEW) {
+                    mirrorInitialCommander(DeltaPacket.getIdFromDeltaKey(deltaKey), props);
+                    continue;
+                }
+                if (objectType != DeltaPacket.TYPE_CSV && objectType != DeltaPacket.TYPE_CARD_VIEW) {
+                    continue;
+                }
+
                 final Object name = props.get(TrackableProperty.Name);
-                if (!(name instanceof String cardName)) {
+                if (!(name instanceof String cardName) || cardName.isEmpty()) {
                     continue;
                 }
                 final String realName = RIG_TO_REAL_CARD.getOrDefault(cardName, cardName);
-                final String imageKey = realImageKey(realName);
-                if (imageKey != null) {
-                    props.put(TrackableProperty.ImageKey, imageKey);
+                final Object oracle = props.get(TrackableProperty.OracleName);
+                if (!(oracle instanceof String s) || s.isEmpty()) {
+                    props.put(TrackableProperty.OracleName, realName);
+                }
+
+                final CardMeta meta = realCardMeta(realName);
+                if (meta != null) {
+                    if (meta.imageKey() != null) {
+                        props.put(TrackableProperty.ImageKey, meta.imageKey());
+                    }
+                    if (meta.type() != null) {
+                        props.putIfAbsent(TrackableProperty.Type, meta.type());
+                    }
+                    if (meta.manaCost() != null) {
+                        props.putIfAbsent(TrackableProperty.ManaCost, meta.manaCost());
+                        props.putIfAbsent(TrackableProperty.OriginalManaCost, meta.manaCost());
+                    }
+                    if (meta.colors() != null) {
+                        props.putIfAbsent(TrackableProperty.Colors, meta.colors());
+                        props.putIfAbsent(TrackableProperty.OriginalColors, meta.colors());
+                    }
+                    if (meta.oracleText() != null && !meta.oracleText().isEmpty()) {
+                        props.putIfAbsent(TrackableProperty.OracleText, meta.oracleText());
+                    }
+                }
+
+                if (objectType == DeltaPacket.TYPE_CSV) {
+                    final int cardId = DeltaPacket.getIdFromDeltaKey(deltaKey) / 16;
+                    final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, cardId);
+                    Map<TrackableProperty, Object> cardProps = newObjs.get(cardKey);
+                    if (cardProps == null) {
+                        cardProps = deltaObjs.get(cardKey);
+                    }
+                    if (cardProps != null) {
+                        cardProps.putIfAbsent(TrackableProperty.Name, cardName);
+                    }
                 }
             }
         }
     }
 
-    /** Resolves a real Forge card's image key once, caching the result. */
-    private static String realImageKey(final String realName) {
-        final String cached = REAL_IMAGE_KEY_CACHE.get(realName);
+    private void mirrorInitialCommander(final int playerId, final Map<TrackableProperty, Object> props) {
+        if (props.containsKey(TrackableProperty.Commander)) {
+            return;
+        }
+        final Object command = props.get(TrackableProperty.Command);
+        if (!(command instanceof List<?> ids) || ids.isEmpty()) {
+            return;
+        }
+        final PlayerView existing = tracker != null ? tracker.getObj(TrackableTypes.PlayerViewType, playerId) : null;
+        if (existing == null || existing.getCommanders() == null || existing.getCommanders().isEmpty()) {
+            props.put(TrackableProperty.Commander, ids);
+        }
+    }
+
+    /** Resolves a real Forge card's art key and rules metadata once, caching the result. */
+    private static CardMeta realCardMeta(final String realName) {
+        final CardMeta cached = REAL_CARD_META_CACHE.get(realName);
         if (cached != null) {
             return cached;
         }
@@ -434,12 +553,19 @@ public final class RustGameSession implements AutoCloseable {
             if (pc == null) {
                 return null;
             }
-            final String imageKey = pc.getImageKey(false);
-            if (imageKey == null || imageKey.isEmpty()) {
-                return null;
-            }
-            REAL_IMAGE_KEY_CACHE.put(realName, imageKey);
-            return imageKey;
+            final String rawImageKey = pc.getImageKey(false);
+            final String imageKey = (rawImageKey == null || rawImageKey.isEmpty()) ? null : rawImageKey;
+            final CardRules rules = pc.getRules();
+            final ICardFace main = rules != null ? rules.getMainPart() : null;
+            final CardMeta meta = new CardMeta(
+                    imageKey,
+                    main != null ? main.getType() : null,
+                    main != null ? main.getManaCost() : null,
+                    main != null ? main.getColor() : null,
+                    main != null ? main.getOracleText() : null
+            );
+            REAL_CARD_META_CACHE.put(realName, meta);
+            return meta;
         } catch (RuntimeException e) {
             return null;
         }

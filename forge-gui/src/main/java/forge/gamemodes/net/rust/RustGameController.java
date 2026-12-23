@@ -249,11 +249,11 @@ public final class RustGameController implements IGameController {
     }
 
     private void sendAction(final JsonElement action) {
-        client.sendAction(action);
         final Runnable hook = onActionSent;
         if (hook != null) {
             hook.run();
         }
+        client.sendAction(action);
     }
 
     private void sendYieldUpdateToServer(final YieldUpdate update) {

@@ -2,11 +2,15 @@ package forge.gamemodes.net.rust;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import forge.card.CardStateName;
+import forge.card.CardType;
+import forge.card.mana.ManaCost;
 import forge.game.phase.PhaseType;
 import forge.game.zone.ZoneType;
 import forge.gamemodes.net.DeltaPacket;
 import forge.trackable.TrackableProperty;
 import forge.trackable.TrackableTypes;
+import forge.trackable.Tracker;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -21,8 +25,59 @@ final class RustStateDecoder {
     }
 
     static DeltaPacket decodeSnapshot(final JsonObject snapshot) {
-        Map<Integer, Map<TrackableProperty, Object>> newObjects = decodeObjects(snapshot.getAsJsonObject("objects"));
-        return new DeltaPacket(requireLong(snapshot, "sequenceNumber"), null, newObjects, 0, null);
+        return decodeSnapshot(snapshot, null);
+    }
+
+    /**
+     * Decodes a snapshot into a {@link DeltaPacket}. When a {@link Tracker} is
+     * supplied, objects that are already tracked go into {@code objectDeltas}
+     * rather than {@code newObjects}, avoiding {@code createObjectOnly} clearing
+     * {@code GameView}/{@code PlayerView} metadata or reallocating every
+     * {@code CardView} on each turn.
+     */
+    static DeltaPacket decodeSnapshot(final JsonObject snapshot, final Tracker tracker) {
+        Map<Integer, Map<TrackableProperty, Object>> decoded = decodeObjects(snapshot.getAsJsonObject("objects"));
+        long sequenceNumber = requireLong(snapshot, "sequenceNumber");
+        if (tracker == null) {
+            return new DeltaPacket(sequenceNumber, null, decoded, 0, null);
+        }
+        Map<Integer, Map<TrackableProperty, Object>> objectDeltas = new HashMap<>();
+        Map<Integer, Map<TrackableProperty, Object>> newObjects = new HashMap<>();
+        for (Map.Entry<Integer, Map<TrackableProperty, Object>> entry : decoded.entrySet()) {
+            int deltaKey = entry.getKey();
+            Map<TrackableProperty, Object> props = entry.getValue();
+            if (isAlreadyTracked(tracker, deltaKey)) {
+                if (DeltaPacket.getTypeFromDeltaKey(deltaKey) == DeltaPacket.TYPE_CARD_VIEW) {
+                    Object zone = props.get(TrackableProperty.Zone);
+                    if (zone != null && zone != ZoneType.Battlefield) {
+                        props.putIfAbsent(TrackableProperty.Tapped, false);
+                        props.putIfAbsent(TrackableProperty.Attacking, false);
+                    }
+                }
+                objectDeltas.put(deltaKey, props);
+            } else {
+                newObjects.put(deltaKey, props);
+            }
+        }
+        return new DeltaPacket(sequenceNumber, objectDeltas, newObjects, 0, null);
+    }
+
+    private static boolean isAlreadyTracked(final Tracker tracker, final int deltaKey) {
+        int objectType = DeltaPacket.getTypeFromDeltaKey(deltaKey);
+        int objectId = DeltaPacket.getIdFromDeltaKey(deltaKey);
+        return switch (objectType) {
+            case DeltaPacket.TYPE_GAME_VIEW -> true;
+            case DeltaPacket.TYPE_PLAYER_VIEW -> tracker.hasObj(TrackableTypes.PlayerViewType, objectId);
+            case DeltaPacket.TYPE_CARD_VIEW -> tracker.hasObj(TrackableTypes.CardViewType, objectId);
+            case DeltaPacket.TYPE_STACK_ITEM_VIEW -> tracker.hasObj(TrackableTypes.StackItemViewType, objectId);
+            case DeltaPacket.TYPE_CSV -> {
+                int cardId = objectId / 16;
+                int stateOrdinal = objectId % 16;
+                yield stateOrdinal == CardStateName.Original.ordinal()
+                        && tracker.hasObj(TrackableTypes.CardViewType, cardId);
+            }
+            default -> false;
+        };
     }
 
     static DeltaPacket decodeDelta(final JsonObject delta) {
@@ -83,13 +138,59 @@ final class RustStateDecoder {
         return result;
     }
 
+    static PhaseType parsePhaseType(final String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        try {
+            return PhaseType.valueOf(raw);
+        } catch (IllegalArgumentException ignored) {
+            // Fall through to PascalCase names emitted by forge-server.
+        }
+        return switch (raw) {
+            case "Untap" -> PhaseType.UNTAP;
+            case "Upkeep" -> PhaseType.UPKEEP;
+            case "Draw" -> PhaseType.DRAW;
+            case "Main1" -> PhaseType.MAIN1;
+            case "BeginCombat" -> PhaseType.COMBAT_BEGIN;
+            case "DeclareAttackers" -> PhaseType.COMBAT_DECLARE_ATTACKERS;
+            case "DeclareBlockers" -> PhaseType.COMBAT_DECLARE_BLOCKERS;
+            case "FirstStrikeDamage" -> PhaseType.COMBAT_FIRST_STRIKE_DAMAGE;
+            case "CombatDamage" -> PhaseType.COMBAT_DAMAGE;
+            case "EndCombat" -> PhaseType.COMBAT_END;
+            case "Main2" -> PhaseType.MAIN2;
+            case "End", "EndOfTurn" -> PhaseType.END_OF_TURN;
+            case "Cleanup" -> PhaseType.CLEANUP;
+            default -> {
+                try {
+                    yield PhaseType.smartValueOf(raw);
+                } catch (IllegalArgumentException e) {
+                    yield null;
+                }
+            }
+        };
+    }
+
+    static ManaCost parseManaCost(final String raw) {
+        if (raw == null) {
+            return ManaCost.NO_COST;
+        }
+        final String trimmed = raw.trim();
+        if (trimmed.isEmpty() || "no cost".equalsIgnoreCase(trimmed)) {
+            return ManaCost.NO_COST;
+        }
+        final String normalized = trimmed.contains("{")
+                ? trimmed.replace("}{", " ").replace("{", "").replace("}", "").trim()
+                : trimmed;
+        if (normalized.isEmpty()) {
+            return ManaCost.NO_COST;
+        }
+        return new ManaCost(normalized);
+    }
+
     private static Object convertValue(final TrackableProperty property, final JsonElement value) {
         if (property == TrackableProperty.Phase && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
-            try {
-                return PhaseType.valueOf(value.getAsString());
-            } catch (IllegalArgumentException e) {
-                return null;
-            }
+            return parsePhaseType(value.getAsString());
         }
         if (property == TrackableProperty.Zone && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
             try {
@@ -111,6 +212,13 @@ final class RustStateDecoder {
         }
         if (type == TrackableTypes.StringType) {
             return value.getAsString();
+        }
+        if (type == TrackableTypes.CardTypeViewType && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
+            String rawType = value.getAsString();
+            return rawType.isEmpty() ? CardType.EMPTY : CardType.parse(rawType, false);
+        }
+        if (type == TrackableTypes.ManaCostType && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
+            return parseManaCost(value.getAsString());
         }
         if (type == TrackableTypes.CardViewType
                 || type == TrackableTypes.PlayerViewType

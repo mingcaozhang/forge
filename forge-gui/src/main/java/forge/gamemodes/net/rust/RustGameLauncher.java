@@ -82,7 +82,10 @@ public final class RustGameLauncher implements AutoCloseable {
         session.applyLine(line);
         if (session.getGameView() != null) {
             openViewIfNeeded(humanName);
-            session.surfacePrompt();
+            session.syncMatchChrome();
+            if ("snapshot".equals(line.type())) {
+                session.surfacePrompt();
+            }
         }
     }
 
@@ -98,6 +101,7 @@ public final class RustGameLauncher implements AutoCloseable {
         gameView.set(TrackableProperty.Players, new TrackableCollection<>(List.of(human, ai)));
         gui.setOriginalGameController(human, controller);
         gui.openView(new TrackableCollection<>(human));
+        session.notifyViewOpened();
         controller.setOnActionSent(session::clearPromptUi);
     }
 

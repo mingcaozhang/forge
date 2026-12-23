@@ -352,6 +352,118 @@ public class RustProtocolAdapterShould {
         }
     }
 
+    @Test
+    public void decodePascalCasePhasesCardTypeAndManaCost() {
+        assertThat(RustStateDecoder.parsePhaseType("Untap")).isEqualTo(PhaseType.UNTAP);
+        assertThat(RustStateDecoder.parsePhaseType("Upkeep")).isEqualTo(PhaseType.UPKEEP);
+        assertThat(RustStateDecoder.parsePhaseType("Draw")).isEqualTo(PhaseType.DRAW);
+        assertThat(RustStateDecoder.parsePhaseType("Main1")).isEqualTo(PhaseType.MAIN1);
+        assertThat(RustStateDecoder.parsePhaseType("BeginCombat")).isEqualTo(PhaseType.COMBAT_BEGIN);
+        assertThat(RustStateDecoder.parsePhaseType("DeclareAttackers")).isEqualTo(PhaseType.COMBAT_DECLARE_ATTACKERS);
+        assertThat(RustStateDecoder.parsePhaseType("DeclareBlockers")).isEqualTo(PhaseType.COMBAT_DECLARE_BLOCKERS);
+        assertThat(RustStateDecoder.parsePhaseType("CombatDamage")).isEqualTo(PhaseType.COMBAT_DAMAGE);
+        assertThat(RustStateDecoder.parsePhaseType("EndCombat")).isEqualTo(PhaseType.COMBAT_END);
+        assertThat(RustStateDecoder.parsePhaseType("Main2")).isEqualTo(PhaseType.MAIN2);
+        assertThat(RustStateDecoder.parsePhaseType("End")).isEqualTo(PhaseType.END_OF_TURN);
+        assertThat(RustStateDecoder.parsePhaseType("MAIN1")).isEqualTo(PhaseType.MAIN1);
+
+        final int csvKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CSV, 10 * 16);
+        final JsonObject snapshot = parse(String.format("""
+                {
+                  "sequenceNumber": 1,
+                  "objects": {
+                    "%d": {
+                      "Turn": 2,
+                      "Phase": "DeclareAttackers"
+                    },
+                    "%d": {
+                      "Name": "Grizzly Bears",
+                      "OracleName": "",
+                      "Type": "Creature Bear",
+                      "ManaCost": "1 G"
+                    }
+                  }
+                }
+                """, ROOT_KEY, csvKey));
+
+        final DeltaPacket packet = RustStateDecoder.decodeSnapshot(snapshot);
+        assertThat(packet.getNewObjects().get(ROOT_KEY).get(TrackableProperty.Phase))
+                .isEqualTo(PhaseType.COMBAT_DECLARE_ATTACKERS);
+        final Map<TrackableProperty, Object> csvProps = packet.getNewObjects().get(csvKey);
+        assertThat(csvProps.get(TrackableProperty.Type)).isNotNull();
+        assertThat(((forge.card.CardTypeView) csvProps.get(TrackableProperty.Type)).isCreature()).isTrue();
+        assertThat(csvProps.get(TrackableProperty.ManaCost)).isNotNull();
+        assertThat(((forge.card.mana.ManaCost) csvProps.get(TrackableProperty.ManaCost)).getCMC()).isEqualTo(2);
+        assertThat(RustStateDecoder.parseManaCost("{3}{R}{G}").getCMC()).isEqualTo(5);
+        assertThat(RustStateDecoder.parseManaCost("no cost").isNoCost()).isTrue();
+    }
+
+    @Test
+    public void subsequentSnapshotsUpdateTrackedObjectsInPlaceAndSyncChrome() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int csvKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CSV, 10 * 16);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":40,"Command":[10],"Hand":[],"Battlefield":[]},"%d":{"Name":"AI","Life":40,"Command":[],"Hand":[],"Battlefield":[]},"%d":{"Owner":0,"Controller":0,"Zone":"Command"},"%d":{"Name":"Grizzly Bears","OracleName":"","Type":"Creature Bear","ManaCost":"1 G"}}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"%d":{"Turn":2,"Phase":"DeclareAttackers","PlayerTurn":1,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":37,"Command":[],"Hand":[],"Battlefield":[]},"%d":{"Name":"AI","Life":40,"Command":[],"Hand":[],"Battlefield":[10]},"%d":{"Owner":0,"Controller":1,"Zone":"Battlefield","Tapped":true,"Attacking":true},"%d":{"Name":"Grizzly Bears","OracleName":"","Type":"Creature Bear","ManaCost":"1 G"}}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, csvKey, ROOT_KEY, p0Key, p1Key, cardKey, csvKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.syncMatchChrome();
+
+            final GameView gv = session.getGameView();
+            final PlayerView human = session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
+            final CardView bear = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            assertThat(gv.getTurn()).isEqualTo(1);
+            assertThat(gv.getPhase()).isEqualTo(PhaseType.MAIN1);
+            assertThat(gv.getTitle()).isEqualTo("Alice vs Bob");
+            assertThat(gv.getGameType()).isEqualTo(forge.game.GameType.Commander);
+            assertThat(human.getCommanders()).containsExactly(bear);
+            assertThat(bear.getName()).isEqualTo("Grizzly Bears");
+            assertThat(bear.getCurrentState().getOracleName()).isEqualTo("Grizzly Bears");
+            Mockito.verify(gui).updateTurn(human);
+            Mockito.verify(gui).updatePhase(false);
+
+            // Second snapshot reuses existing CardView/PlayerView/GameView instances without wiping metadata
+            session.applyNextLine();
+            session.syncMatchChrome();
+            assertThat(session.getTracker().getObj(TrackableTypes.CardViewType, 10)).isSameAs(bear);
+            assertThat(gv.getTurn()).isEqualTo(2);
+            assertThat(gv.getPhase()).isEqualTo(PhaseType.COMBAT_DECLARE_ATTACKERS);
+            assertThat(gv.getTitle()).isEqualTo("Alice vs Bob");
+            assertThat(human.getLife()).isEqualTo(37);
+            assertThat(human.getCommanders()).containsExactly(bear);
+            assertThat(bear.isTapped()).isTrue();
+            final PlayerView ai = session.getTracker().getObj(TrackableTypes.PlayerViewType, 1);
+            Mockito.verify(gui).updateTurn(ai);
+            Mockito.verify(gui, Mockito.times(2)).updatePhase(false);
+        }
+    }
+
+    @Test
+    public void controllerClearsPromptBeforeWritingActionToWire() throws IOException {
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(""), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final int[] observedLengthDuringHook = {-1};
+            controller.setOnActionSent(() -> observedLengthDuringHook[0] = output.getBuffer().length());
+
+            controller.selectButtonOk();
+
+            assertThat(observedLengthDuringHook[0]).isEqualTo(0);
+            assertThat(actionLine(output)).isEqualTo("Ok");
+        }
+    }
+
     private static JsonObject parse(final String line) {
         return JsonParser.parseString(line).getAsJsonObject();
     }
