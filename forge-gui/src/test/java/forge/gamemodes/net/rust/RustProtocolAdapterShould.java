@@ -314,7 +314,7 @@ public class RustProtocolAdapterShould {
             final RustGameController controller = new RustGameController(client);
             final RustGameSession session = new RustGameSession(client, gui, controller);
 
-            // 1. MULLIGAN surfaces Keep/Mulligan buttons
+            // 1. MULLIGAN surfaces Keep/Mulligan buttons and ignores stray card clicks
             session.applyNextLine();
             final PlayerView human = new PlayerView(0, session.getTracker());
             final PlayerView ai = new PlayerView(1, session.getTracker());
@@ -324,13 +324,19 @@ public class RustProtocolAdapterShould {
             session.getTracker().putObj(TrackableTypes.CardViewType, 10, bear);
             session.surfacePrompt();
             Mockito.verify(gui).updateButtons(human, "Keep", "Mulligan", true, true, true);
+            assertThat(controller.selectCard(bear, null, null)).isFalse();
+            assertThat(output.toString()).isEmpty();
 
-            // 2. ATTACK populates card selection candidates
+            // 2. ATTACK populates card selection candidates and allows clicking listed cards only
             session.applyNextLine();
             session.surfacePrompt();
             final ArgumentCaptor<Selection> selectionCaptor = ArgumentCaptor.forClass(Selection.class);
             Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
             assertThat(selectionCaptor.getValue().cards()).containsExactly(bear);
+            assertThat(controller.selectCard(new CardView(99, session.getTracker()), null, null)).isFalse();
+            assertThat(output.toString()).isEmpty();
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
 
             // 3. SELECT_PLAYER populates player targets
             session.applyNextLine();

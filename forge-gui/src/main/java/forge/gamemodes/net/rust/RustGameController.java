@@ -32,6 +32,9 @@ public final class RustGameController implements IGameController {
     private final YieldController yieldController = new YieldController(null);
     private final IMacroSystem macros = new NoOpMacroSystem();
     private volatile Runnable onActionSent;
+    private volatile java.util.Set<Integer> allowedCardIds;
+    private volatile java.util.Set<Integer> allowedPlayerIds;
+    private volatile java.util.Set<Integer> allowedStackItemIds;
 
     public RustGameController(final RustClient client) {
         this.client = client;
@@ -39,6 +42,21 @@ public final class RustGameController implements IGameController {
 
     void setOnActionSent(final Runnable onActionSent) {
         this.onActionSent = onActionSent;
+    }
+
+    /**
+     * Restricts card/player/stack clicks to the active prompt's legal candidates.
+     * Forge's Swing {@code VZone} forwards every left/right click on any card
+     * panel to {@link #selectCard}, even while deciding Keep/Mulligan or
+     * inspecting non-playable cards; filtering here turns stray clicks into
+     * harmless no-ops instead of sending illegal actions to the Rust server.
+     */
+    void setAllowedSelections(final java.util.Set<Integer> cards,
+                              final java.util.Set<Integer> players,
+                              final java.util.Set<Integer> stackItems) {
+        this.allowedCardIds = cards;
+        this.allowedPlayerIds = players;
+        this.allowedStackItemIds = stackItems;
     }
 
     @Override
@@ -61,6 +79,10 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void selectPlayer(final PlayerView playerView, final ITriggerEvent triggerEvent) {
+        final java.util.Set<Integer> allowed = allowedPlayerIds;
+        if (playerView == null || (allowed != null && !allowed.contains(playerView.getId()))) {
+            return;
+        }
         sendAction(objectAction("SelectPlayer", fields(
                 new String[]{"player"},
                 new JsonElement[]{new JsonPrimitive(playerView.getId())}
@@ -69,10 +91,16 @@ public final class RustGameController implements IGameController {
 
     @Override
     public boolean selectCard(final CardView cardView, final List<CardView> otherCardViewsToSelect, final ITriggerEvent triggerEvent) {
+        final java.util.Set<Integer> allowed = allowedCardIds;
+        if (cardView == null || (allowed != null && !allowed.contains(cardView.getId()))) {
+            return false;
+        }
         JsonArray otherCards = new JsonArray();
         if (otherCardViewsToSelect != null) {
             for (CardView other : otherCardViewsToSelect) {
-                otherCards.add(other.getId());
+                if (other != null && (allowed == null || allowed.contains(other.getId()))) {
+                    otherCards.add(other.getId());
+                }
             }
         }
         sendAction(objectAction("SelectCard", fields(
@@ -107,6 +135,10 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void selectStackItem(final StackItemView item) {
+        final java.util.Set<Integer> allowed = allowedStackItemIds;
+        if (item == null || (allowed != null && !allowed.contains(item.getId()))) {
+            return;
+        }
         sendAction(objectAction("SelectStackItem", fields(
                 new String[]{"item"},
                 new JsonElement[]{new JsonPrimitive(item.getId())}

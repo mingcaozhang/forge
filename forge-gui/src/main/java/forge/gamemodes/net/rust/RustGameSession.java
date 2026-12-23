@@ -182,6 +182,10 @@ public final class RustGameSession implements AutoCloseable {
             case "SELECT_CARD", "ATTACK", "BLOCK" -> {
                 final List<CardView> cards = resolveCardCandidates(prompt);
                 final List<TrackableObject> targets = resolvePlayerCandidates(prompt);
+                updateAllowedSelections(
+                        resolveIntIds(prompt, "cardCandidates"),
+                        resolveIntIds(prompt, "playerCandidates"),
+                        java.util.Set.of());
                 final int effectiveMax = maxCount > 0 ? maxCount : Math.max(1, cards.size());
                 gui.setSelection(new Selection(cards, minCount, effectiveMax, targets, List.of(), cards));
                 gui.showPromptMessage(human, messageText);
@@ -189,6 +193,10 @@ public final class RustGameSession implements AutoCloseable {
             }
             case "SELECT_PLAYER" -> {
                 final List<TrackableObject> targets = resolvePlayerCandidates(prompt);
+                updateAllowedSelections(
+                        java.util.Set.of(),
+                        resolveIntIds(prompt, "playerCandidates"),
+                        java.util.Set.of());
                 final int effectiveMax = maxCount > 0 ? maxCount : 1;
                 gui.setSelection(new Selection(List.of(), minCount, effectiveMax, targets, List.of(), List.of()));
                 gui.showPromptMessage(human, messageText);
@@ -196,33 +204,62 @@ public final class RustGameSession implements AutoCloseable {
             }
             case "SELECT_STACK_ITEM" -> {
                 final List<TrackableObject> targets = resolveStackItemCandidates(prompt);
+                updateAllowedSelections(
+                        java.util.Set.of(),
+                        java.util.Set.of(),
+                        resolveIntIds(prompt, "stackItemCandidates"));
                 final int effectiveMax = maxCount > 0 ? maxCount : 1;
                 gui.setSelection(new Selection(List.of(), minCount, effectiveMax, targets, List.of(), List.of()));
                 gui.showPromptMessage(human, messageText);
                 gui.updateButtons(human, optional || minCount == 0, true, false);
             }
             case "MULLIGAN" -> {
+                updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
                 gui.updateButtons(human, "Keep", "Mulligan", true, true, true);
             }
             case "CONFIRM" -> {
+                updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
                 gui.updateButtons(human, true, optional, true);
             }
             case "SELECT_ABILITY", "CHOOSE_MODE" -> {
+                updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
                 gui.updateButtons(human, optional || minCount == 0, true, false);
                 surfaceChoiceDialog(kind, prompt, messageText, minCount, maxCount, optional);
             }
             default -> {
+                updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
                 gui.updateButtons(human, true, true, true);
             }
         }
+    }
+
+    private void updateAllowedSelections(final java.util.Set<Integer> cards,
+                                         final java.util.Set<Integer> players,
+                                         final java.util.Set<Integer> stackItems) {
+        if (controller != null) {
+            controller.setAllowedSelections(cards, players, stackItems);
+        }
+    }
+
+    private static java.util.Set<Integer> resolveIntIds(final JsonObject prompt, final String key) {
+        final java.util.Set<Integer> out = new java.util.HashSet<>();
+        final JsonElement ids = prompt.get(key);
+        if (ids != null && ids.isJsonArray()) {
+            for (final JsonElement id : ids.getAsJsonArray()) {
+                if (!id.isJsonNull()) {
+                    out.add(id.getAsInt());
+                }
+            }
+        }
+        return out;
     }
 
     private void surfaceChoiceDialog(final String kind, final JsonObject prompt, final String messageText,
@@ -343,6 +380,7 @@ public final class RustGameSession implements AutoCloseable {
 
     /** Clears any visible prompt and disables the OK/Cancel buttons. */
     public void clearPromptUi() {
+        updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
         if (tracker == null) {
             return;
         }
