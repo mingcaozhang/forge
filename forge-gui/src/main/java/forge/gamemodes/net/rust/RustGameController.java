@@ -94,9 +94,14 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void selectAbility(final SpellAbilityView sa) {
+        selectAbilityId(sa.getId());
+    }
+
+    /** Sends {@code SelectAbility} for a synthetic 1-based ability or mode index. */
+    void selectAbilityId(final int abilityId) {
         sendAction(objectAction("SelectAbility", fields(
                 new String[]{"ability"},
-                new JsonElement[]{new JsonPrimitive(sa.getId())}
+                new JsonElement[]{new JsonPrimitive(abilityId)}
         )));
     }
 

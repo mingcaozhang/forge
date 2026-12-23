@@ -143,7 +143,16 @@ public final class DckToDeckSpec {
     public static String buildDeckspec(Path cardsDir, String playerName,
                                        Map<String, Integer> commander, Map<String, Integer> main)
             throws IOException {
-        Map<String, Path> cardScripts = indexCardScripts(cardsDir);
+        return buildDeckspec(indexCardScripts(cardsDir), playerName, commander, main);
+    }
+
+    /**
+     * Same as {@link #buildDeckspec(Path, String, Map, Map)}, reusing an already
+     * indexed {@code cardsfolder} map so batched sweeps scan disk only once.
+     */
+    static String buildDeckspec(Map<String, Path> cardScripts, String playerName,
+                                Map<String, Integer> commander, Map<String, Integer> main)
+            throws IOException {
         List<String> commanderLines = new ArrayList<>();
         for (Map.Entry<String, Integer> entry : sortedByCaseInsensitiveName(commander)) {
             appendEntry(commanderLines, entry.getValue(), scriptFor(cardScripts, entry.getKey()));
@@ -174,7 +183,7 @@ public final class DckToDeckSpec {
         return readScript(scriptPath);
     }
 
-    private static Map<String, Path> indexCardScripts(Path cardsDir) throws IOException {
+    static Map<String, Path> indexCardScripts(Path cardsDir) throws IOException {
         Map<String, Path> byName = new HashMap<>();
         try (Stream<Path> stream = Files.walk(cardsDir)) {
             List<Path> files = stream

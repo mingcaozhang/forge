@@ -6,10 +6,12 @@ import forge.StaticData;
 import forge.game.GameView;
 import forge.game.card.CardView;
 import forge.game.player.PlayerView;
+import forge.game.spellability.StackItemView;
 import forge.gamemodes.match.Selection;
 import forge.gamemodes.net.DeltaPacket;
 import forge.gui.interfaces.IGuiGame;
 import forge.item.PaperCard;
+import forge.trackable.TrackableObject;
 import forge.trackable.Tracker;
 import forge.trackable.TrackableProperty;
 import forge.trackable.TrackableTypes;
@@ -36,6 +38,7 @@ public final class RustGameSession implements AutoCloseable {
 
     private final RustClient client;
     private final IGuiGame gui;
+    private final RustGameController controller;
 
     private Tracker tracker;
     private GameView gameView;
@@ -45,8 +48,14 @@ public final class RustGameSession implements AutoCloseable {
     private JsonObject pendingPrompt;
 
     public RustGameSession(final RustClient client, final IGuiGame gui) {
+        this(client, gui, null);
+    }
+
+    public RustGameSession(final RustClient client, final IGuiGame gui,
+                           final RustGameController controller) {
         this.client = client;
         this.gui = gui;
+        this.controller = controller;
     }
 
     public void startMatch(final long seed, final String humanDeck, final String aiDeck,
@@ -164,24 +173,172 @@ public final class RustGameSession implements AutoCloseable {
             return;
         }
         final String kind = prompt.get("kind").getAsString();
-        if ("SELECT_CARD".equals(kind)) {
-            final List<CardView> candidates = new ArrayList<>();
-            final JsonElement ids = prompt.get("cardCandidates");
+        final String messageText = promptMessage(prompt);
+        final int minCount = promptInt(prompt, "minCount", 0);
+        final int maxCount = promptInt(prompt, "maxCount", 0);
+        final boolean optional = promptBool(prompt, "optional", true);
+
+        switch (kind) {
+            case "SELECT_CARD", "ATTACK", "BLOCK" -> {
+                final List<CardView> cards = resolveCardCandidates(prompt);
+                final List<TrackableObject> targets = resolvePlayerCandidates(prompt);
+                final int effectiveMax = maxCount > 0 ? maxCount : Math.max(1, cards.size());
+                gui.setSelection(new Selection(cards, minCount, effectiveMax, targets, List.of(), cards));
+                gui.showPromptMessage(human, messageText);
+                gui.updateButtons(human, true, true, true);
+            }
+            case "SELECT_PLAYER" -> {
+                final List<TrackableObject> targets = resolvePlayerCandidates(prompt);
+                final int effectiveMax = maxCount > 0 ? maxCount : 1;
+                gui.setSelection(new Selection(List.of(), minCount, effectiveMax, targets, List.of(), List.of()));
+                gui.showPromptMessage(human, messageText);
+                gui.updateButtons(human, optional || minCount == 0, true, false);
+            }
+            case "SELECT_STACK_ITEM" -> {
+                final List<TrackableObject> targets = resolveStackItemCandidates(prompt);
+                final int effectiveMax = maxCount > 0 ? maxCount : 1;
+                gui.setSelection(new Selection(List.of(), minCount, effectiveMax, targets, List.of(), List.of()));
+                gui.showPromptMessage(human, messageText);
+                gui.updateButtons(human, optional || minCount == 0, true, false);
+            }
+            case "MULLIGAN" -> {
+                gui.setSelection(Selection.NONE);
+                gui.showPromptMessage(human, messageText);
+                gui.updateButtons(human, "Keep", "Mulligan", true, true, true);
+            }
+            case "CONFIRM" -> {
+                gui.setSelection(Selection.NONE);
+                gui.showPromptMessage(human, messageText);
+                gui.updateButtons(human, true, optional, true);
+            }
+            case "SELECT_ABILITY", "CHOOSE_MODE" -> {
+                gui.setSelection(Selection.NONE);
+                gui.showPromptMessage(human, messageText);
+                gui.updateButtons(human, optional || minCount == 0, true, false);
+                surfaceChoiceDialog(kind, prompt, messageText, minCount, maxCount, optional);
+            }
+            default -> {
+                gui.setSelection(Selection.NONE);
+                gui.showPromptMessage(human, messageText);
+                gui.updateButtons(human, true, true, true);
+            }
+        }
+    }
+
+    private void surfaceChoiceDialog(final String kind, final JsonObject prompt, final String messageText,
+                                     final int minCount, final int maxCount, final boolean optional) {
+        if (controller == null) {
+            return;
+        }
+        final List<String> stringCandidates = resolveStringCandidates(prompt);
+        final List<Integer> abilityIds = new ArrayList<>();
+        final List<String> labels = new ArrayList<>();
+        if ("CHOOSE_MODE".equals(kind)) {
+            for (int i = 0; i < stringCandidates.size(); i++) {
+                abilityIds.add(i + 1);
+                labels.add(stringCandidates.get(i));
+            }
+        } else {
+            final JsonElement ids = prompt.get("abilityCandidates");
             if (ids != null && ids.isJsonArray()) {
-                for (final JsonElement id : ids.getAsJsonArray()) {
-                    final CardView card = tracker.getObj(TrackableTypes.CardViewType, id.getAsInt());
-                    if (card != null) {
-                        candidates.add(card);
-                    }
+                int i = 0;
+                for (final JsonElement idEl : ids.getAsJsonArray()) {
+                    final int id = idEl.getAsInt();
+                    abilityIds.add(id);
+                    labels.add(i < stringCandidates.size() ? stringCandidates.get(i) : "Ability " + id);
+                    i++;
                 }
             }
-            gui.setSelection(new Selection(candidates, 0, 1, List.of(), List.of(), candidates));
-        } else {
-            gui.setSelection(Selection.NONE);
         }
+        if (labels.isEmpty()) {
+            return;
+        }
+        final int effectiveMin = optional ? 0 : Math.max(1, minCount);
+        final int effectiveMax = maxCount > 0 ? Math.min(maxCount, labels.size()) : 1;
+        final String title = messageText.isEmpty() ? "Choose an option" : messageText;
+        final List<String> picked = gui.getChoices(title, effectiveMin, effectiveMax, labels);
+        if (picked != null && !picked.isEmpty()) {
+            final int chosenIndex = labels.indexOf(picked.get(0));
+            if (chosenIndex >= 0 && chosenIndex < abilityIds.size()) {
+                controller.selectAbilityId(abilityIds.get(chosenIndex));
+                return;
+            }
+        }
+        if (optional && "CHOOSE_MODE".equals(kind)) {
+            controller.selectButtonOk();
+        } else {
+            controller.selectButtonCancel();
+        }
+    }
+
+    private List<CardView> resolveCardCandidates(final JsonObject prompt) {
+        final List<CardView> candidates = new ArrayList<>();
+        final JsonElement ids = prompt.get("cardCandidates");
+        if (ids != null && ids.isJsonArray()) {
+            for (final JsonElement id : ids.getAsJsonArray()) {
+                final CardView card = tracker.getObj(TrackableTypes.CardViewType, id.getAsInt());
+                if (card != null) {
+                    candidates.add(card);
+                }
+            }
+        }
+        return candidates;
+    }
+
+    private List<TrackableObject> resolvePlayerCandidates(final JsonObject prompt) {
+        final List<TrackableObject> targets = new ArrayList<>();
+        final JsonElement ids = prompt.get("playerCandidates");
+        if (ids != null && ids.isJsonArray()) {
+            for (final JsonElement id : ids.getAsJsonArray()) {
+                final PlayerView player = tracker.getObj(TrackableTypes.PlayerViewType, id.getAsInt());
+                if (player != null) {
+                    targets.add(player);
+                }
+            }
+        }
+        return targets;
+    }
+
+    private List<TrackableObject> resolveStackItemCandidates(final JsonObject prompt) {
+        final List<TrackableObject> targets = new ArrayList<>();
+        final JsonElement ids = prompt.get("stackItemCandidates");
+        if (ids != null && ids.isJsonArray()) {
+            for (final JsonElement id : ids.getAsJsonArray()) {
+                final StackItemView item = tracker.getObj(TrackableTypes.StackItemViewType, id.getAsInt());
+                if (item != null) {
+                    targets.add(item);
+                }
+            }
+        }
+        return targets;
+    }
+
+    private static List<String> resolveStringCandidates(final JsonObject prompt) {
+        final List<String> out = new ArrayList<>();
+        final JsonElement strings = prompt.get("stringCandidates");
+        if (strings != null && strings.isJsonArray()) {
+            for (final JsonElement s : strings.getAsJsonArray()) {
+                if (!s.isJsonNull()) {
+                    out.add(s.getAsString());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String promptMessage(final JsonObject prompt) {
         final JsonElement message = prompt.get("message");
-        gui.showPromptMessage(human, message != null && !message.isJsonNull() ? message.getAsString() : "");
-        gui.updateButtons(human, true, true, true);
+        return message != null && !message.isJsonNull() ? message.getAsString() : "";
+    }
+
+    private static int promptInt(final JsonObject prompt, final String key, final int fallback) {
+        final JsonElement el = prompt.get(key);
+        return el != null && !el.isJsonNull() ? el.getAsInt() : fallback;
+    }
+
+    private static boolean promptBool(final JsonObject prompt, final String key, final boolean fallback) {
+        final JsonElement el = prompt.get(key);
+        return el != null && !el.isJsonNull() ? el.getAsBoolean() : fallback;
     }
 
     /** Clears any visible prompt and disables the OK/Cancel buttons. */

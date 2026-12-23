@@ -14,12 +14,16 @@ import forge.gamemodes.net.event.IdentifiableNetEvent;
 import forge.gamemodes.net.event.NetEvent;
 import forge.gamemodes.match.DrawOfferMessage;
 import forge.gamemodes.match.NextGameDecision;
+import forge.gamemodes.match.Selection;
 import forge.gui.GuiBase;
 import forge.gui.interfaces.IGuiBase;
+import forge.gui.interfaces.IGuiGame;
 import forge.localinstance.properties.ForgePreferences.FPref;
 import forge.trackable.TrackableProperty;
+import forge.trackable.TrackableTypes;
 import forge.trackable.Tracker;
 import forge.util.Localizer;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
@@ -290,6 +294,55 @@ public class RustProtocolAdapterShould {
             JsonObject yieldUpdate = yieldUpdateObject(output);
             assertThat(yieldUpdate.get("pref").getAsString()).isEqualTo("PLAYER_NAME");
             assertThat(yieldUpdate.get("value").getAsString()).isEqualTo("Alice");
+        }
+    }
+
+    @Test
+    public void surfacePromptHandlesMulliganAttackSelectPlayerAndChooseMode() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"MULLIGAN","playerId":0,"message":"Keep or mulligan?"}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false}},"prompt":{"kind":"SELECT_PLAYER","playerId":0,"message":"Choose target player","playerCandidates":[1],"minCount":1,"maxCount":1,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":3,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false}},"prompt":{"kind":"CHOOSE_MODE","playerId":0,"message":"Choose a mode","stringCandidates":["Draw a card","Deal 3 damage"],"minCount":1,"maxCount":1,"optional":false}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        Mockito.when(gui.getChoices(Mockito.eq("Choose a mode"), Mockito.eq(1), Mockito.eq(1), Mockito.anyList()))
+                .thenReturn(List.of("Deal 3 damage"));
+
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            // 1. MULLIGAN surfaces Keep/Mulligan buttons
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final PlayerView ai = new PlayerView(1, session.getTracker());
+            final CardView bear = new CardView(10, session.getTracker());
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 1, ai);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, bear);
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "Keep", "Mulligan", true, true, true);
+
+            // 2. ATTACK populates card selection candidates
+            session.applyNextLine();
+            session.surfacePrompt();
+            final ArgumentCaptor<Selection> selectionCaptor = ArgumentCaptor.forClass(Selection.class);
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getValue().cards()).containsExactly(bear);
+
+            // 3. SELECT_PLAYER populates player targets
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getValue().targets()).containsExactly(ai);
+
+            // 4. CHOOSE_MODE invokes getChoices and sends 1-based SelectAbility { ability: 2 }
+            session.applyNextLine();
+            session.surfacePrompt();
+            final JsonObject sent = actionObject(output);
+            assertThat(sent.get("ability").getAsInt()).isEqualTo(2);
         }
     }
 

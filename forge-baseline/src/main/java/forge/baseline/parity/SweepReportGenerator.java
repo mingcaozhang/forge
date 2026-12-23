@@ -6,36 +6,46 @@ import forge.baseline.parity.ParityRunner.ParityReport;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * The Java side of Phase 40.2.2: the uniform single-card sweep harness
- * generator. For a target card name and seed it synthesizes a deterministic
+ * The Java side of Phase 40.2.2 / 40.5.2: the uniform single-card sweep harness
+ * generator. Supports both single-card generation ({@code --target}) and
+ * batched multi-threaded sweeps ({@code --targets-file} or {@code --all-cards})
+ * inside a single JVM, indexing {@code cardsfolder} once and reusing the
+ * neutral opponent deck spec across all targets.
+ *
+ * <p>For each target card name and seed it synthesizes a deterministic
  * two-player Commander matchup, runs it headlessly through
  * {@link ParityRunner#run} with the {@code sweep} policy (and the hand rig)
- * and {@code fullState} enabled, and commits a self-contained fixture
- * directory (the two inline-script deck specs, an {@code input.txt}, and a
- * full-state {@code report.txt}).
+ * and {@code fullState} enabled, and writes a self-contained fixture directory
+ * ({@code deck-0.deckspec}, {@code deck-1.deckspec}, {@code input.txt}, and
+ * {@code report.txt}).
  *
- * <p>The target player (player 0) carries the card under test: a 20-card main
- * of the fixed 19 basic-land ramp (4 Mountain / 4 Island / 4 Swamp / 4 Forest /
- * 3 Plains) plus the target, with {@code Serra Angel} as commander. The neutral
- * opponent (player 1) is the 19 basic lands with the same commander. The sweep
- * hand rig moves the target from player 0's library into its hand at the
- * start-game hook, so the {@code sweep} policy casts (or drops) it on the first
- * turn it is legal, and the report shows exactly that one card interacting.
- *
- * <p>The Rust {@code forge-live} engine replays the same fixture
- * (seed, decks, policy, target) and must reproduce the identical canonical
- * state string and outcome for every step.
- *
- * <p>Usage (from anywhere, with an absolute {@code --res-dir}):
+ * <p>Single-card usage:
  * <pre>{@code
  * java forge.baseline.parity.SweepReportGenerator \
  *     --target "Lightning Bolt" --seed 40101 \
  *     --out-dir /home/ming/Projects/forge-rs/fixtures/sweep \
+ *     --res-dir /home/ming/Projects/forge/forge-gui/res
+ * }</pre>
+ *
+ * <p>Batched usage:
+ * <pre>{@code
+ * java forge.baseline.parity.SweepReportGenerator \
+ *     --all-cards --offset 0 --limit 500 --seed 50000 --threads 4 --resume \
+ *     --out-dir /home/ming/Projects/forge-rs/fixtures/sweep-batch \
  *     --res-dir /home/ming/Projects/forge/forge-gui/res
  * }</pre>
  *
@@ -52,19 +62,34 @@ public final class SweepReportGenerator {
     private SweepReportGenerator() {
     }
 
+    /** Summary of one batched sweep run. */
+    public record BatchSummary(int total, int succeeded, int skipped, List<String> failures) {
+    }
+
     public static void main(String[] args) {
         String target = null;
+        Path targetsFile = null;
+        boolean allCards = false;
         long seed = -1;
+        int offset = 0;
+        int limit = Integer.MAX_VALUE;
+        int threads = 1;
+        boolean resume = false;
         Path outDir = null;
         Path resDir = null;
         long timeoutMillis = DEFAULT_TIMEOUT_MILLIS;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
-            String value;
             switch (arg) {
                 case "--target" -> target = value(args, ++i, arg);
+                case "--targets-file" -> targetsFile = Path.of(value(args, ++i, arg));
+                case "--all-cards" -> allCards = true;
                 case "--seed" -> seed = parseLong(value(args, ++i, arg));
+                case "--offset" -> offset = (int) parseLong(value(args, ++i, arg));
+                case "--limit" -> limit = (int) parseLong(value(args, ++i, arg));
+                case "--threads" -> threads = (int) parseLong(value(args, ++i, arg));
+                case "--resume" -> resume = true;
                 case "--out-dir" -> outDir = Path.of(value(args, ++i, arg));
                 case "--res-dir" -> resDir = Path.of(value(args, ++i, arg));
                 case "--timeout-seconds" -> timeoutMillis = parseLong(value(args, ++i, arg)) * 1000;
@@ -80,9 +105,10 @@ public final class SweepReportGenerator {
             }
         }
 
+        int modes = (target != null ? 1 : 0) + (targetsFile != null ? 1 : 0) + (allCards ? 1 : 0);
         try {
-            if (target == null || target.isBlank()) {
-                throw new ParityException("--target is required");
+            if (modes != 1) {
+                throw new ParityException("specify exactly one of --target, --targets-file, or --all-cards");
             }
             if (seed < 0) {
                 throw new ParityException("--seed is required");
@@ -96,6 +122,12 @@ public final class SweepReportGenerator {
             if (timeoutMillis <= 0) {
                 throw new ParityException("--timeout-seconds must be > 0");
             }
+            if (threads <= 0) {
+                throw new ParityException("--threads must be >= 1");
+            }
+            if (offset < 0 || limit <= 0) {
+                throw new ParityException("--offset must be >= 0 and --limit must be >= 1");
+            }
         } catch (ParityException e) {
             System.err.println("usage error: " + e.getMessage());
             System.exit(2);
@@ -103,10 +135,24 @@ public final class SweepReportGenerator {
         }
 
         try {
-            ParityReport report = generate(target, seed, outDir, resDir, timeoutMillis);
-            System.out.println("wrote " + outDir
-                    .resolve(String.format("sweep-%s-seed-%d", slug(target), seed)).resolve("report.txt")
-                    + " (" + report.steps().size() + " steps) " + report.outcome());
+            if (target != null) {
+                ParityReport report = generate(target, seed, outDir, resDir, timeoutMillis);
+                System.out.println("wrote " + outDir
+                        .resolve(entryDirName(target, seed)).resolve("report.txt")
+                        + " (" + report.steps().size() + " steps) " + report.outcome());
+            } else {
+                List<String> targets = allCards
+                        ? listAllCardNames(resDir.resolve("cardsfolder"))
+                        : readTargetsFile(targetsFile);
+                List<String> slice = sliceTargets(targets, offset, limit);
+                BatchSummary summary = generateBatch(slice, seed + offset, outDir, resDir,
+                        timeoutMillis, threads, resume);
+                System.out.printf("sweep batch finished: total=%d succeeded=%d skipped=%d failed=%d%n",
+                        summary.total(), summary.succeeded(), summary.skipped(), summary.failures().size());
+                if (!summary.failures().isEmpty()) {
+                    System.exit(1);
+                }
+            }
         } catch (ParityException | IOException e) {
             System.err.println("sweep report generation failed: " + e.getMessage());
             if (e.getCause() != null) {
@@ -128,18 +174,162 @@ public final class SweepReportGenerator {
     public static ParityReport generate(String target, long seed, Path outDir, Path resDir,
                                         long timeoutMillis) throws ParityException, IOException {
         Path cardsDir = resDir.resolve("cardsfolder");
+        Map<String, Path> cardScripts = DckToDeckSpec.indexCardScripts(cardsDir);
         Map<String, Integer> commander = Map.of(COMMANDER, 1);
+        String opponentDeckSpec = DckToDeckSpec.buildDeckspec(cardScripts, "Neutral Opponent",
+                commander, basicLands());
+        return generateWithIndex(target, seed, outDir, resDir, timeoutMillis,
+                cardScripts, commander, opponentDeckSpec);
+    }
 
-        // Player 0 (the target player): the 19 basic-land ramp + the target.
-        Map<String, Integer> targetMain = basicLands();
-        targetMain.merge(target, 1, Integer::sum);
-        String targetDeckSpec = DckToDeckSpec.buildDeckspec(cardsDir, "Sweep Player", commander, targetMain);
-
-        // Player 1 (the neutral opponent): the 19 basic-land ramp only.
-        String opponentDeckSpec = DckToDeckSpec.buildDeckspec(cardsDir, "Neutral Opponent",
+    /**
+     * Runs a batched sweep for {@code targets} inside one JVM, indexing
+     * {@code cardsfolder} once and running up to {@code threads} matches in
+     * parallel. Target {@code i} receives seed {@code baseSeed + i}. Writes
+     * {@code manifest.txt} (and {@code failures.txt} when non-empty) in
+     * {@code outDir}.
+     */
+    public static BatchSummary generateBatch(List<String> targets, long baseSeed, Path outDir,
+                                             Path resDir, long timeoutMillis, int threads,
+                                             boolean resume) throws IOException {
+        Files.createDirectories(outDir);
+        Path cardsDir = resDir.resolve("cardsfolder");
+        Map<String, Path> cardScripts = DckToDeckSpec.indexCardScripts(cardsDir);
+        Map<String, Integer> commander = Map.of(COMMANDER, 1);
+        String opponentDeckSpec = DckToDeckSpec.buildDeckspec(cardScripts, "Neutral Opponent",
                 commander, basicLands());
 
-        String entryName = String.format("sweep-%s-seed-%d", slug(target), seed);
+        if (targets.isEmpty()) {
+            writeManifest(outDir, List.of());
+            return new BatchSummary(0, 0, 0, List.of());
+        }
+
+        // Warm StaticData once on the calling thread before fanning out workers.
+        // Run the first non-skipped target serially when threads > 1 to guarantee
+        // one-time static initialization finishes cleanly without contention.
+        record WorkItem(int index, String target, long seed) {
+        }
+        record WorkOutcome(int index, String manifestLine, boolean skipped, String failure) {
+        }
+
+        List<WorkItem> items = new ArrayList<>(targets.size());
+        for (int i = 0; i < targets.size(); i++) {
+            items.add(new WorkItem(i, targets.get(i), baseSeed + i));
+        }
+
+        AtomicInteger done = new AtomicInteger(0);
+        int total = items.size();
+
+        List<Callable<WorkOutcome>> tasks = new ArrayList<>(total);
+        for (int i = 0; i < total; i++) {
+            final WorkItem item = items.get(i);
+            tasks.add(() -> {
+                String entryName = entryDirName(item.target(), item.seed());
+                Path reportPath = outDir.resolve(entryName).resolve("report.txt");
+                if (resume && Files.isRegularFile(reportPath)) {
+                    int n = done.incrementAndGet();
+                    if (n % 100 == 0 || n == total) {
+                        System.out.printf("[%d/%d] skipped (resume) %s%n", n, total, entryName);
+                    }
+                    return new WorkOutcome(item.index(),
+                            String.format("entry=%s seed=%d target=%s", entryName, item.seed(), item.target()),
+                            true, null);
+                }
+                try {
+                    ParityReport report = generateWithIndex(item.target(), item.seed(), outDir, resDir,
+                            timeoutMillis, cardScripts, commander, opponentDeckSpec);
+                    int n = done.incrementAndGet();
+                    if (n % 25 == 0 || n == total) {
+                        System.out.printf("[%d/%d] wrote %s (%d steps)%n",
+                                n, total, entryName, report.steps().size());
+                    }
+                    return new WorkOutcome(item.index(),
+                            String.format("entry=%s seed=%d steps=%d target=%s",
+                                    entryName, item.seed(), report.steps().size(), item.target()),
+                            false, null);
+                } catch (Throwable t) {
+                    done.incrementAndGet();
+                    String msg = item.target() + " (seed=" + item.seed() + "): " + t.getMessage();
+                    return new WorkOutcome(item.index(), null, false, msg);
+                }
+            });
+        }
+
+        List<WorkOutcome> outcomes = new ArrayList<>(total);
+        if (threads == 1) {
+            for (Callable<WorkOutcome> task : tasks) {
+                try {
+                    outcomes.add(task.call());
+                } catch (Exception e) {
+                    throw new ParityException("unexpected sweep worker failure: " + e.getMessage(), e);
+                }
+            }
+        } else {
+            // Execute item 0 serially first to bootstrap StaticData cleanly.
+            try {
+                outcomes.add(tasks.get(0).call());
+            } catch (Exception e) {
+                throw new ParityException("unexpected sweep bootstrap failure: " + e.getMessage(), e);
+            }
+            if (total > 1) {
+                ExecutorService pool = Executors.newFixedThreadPool(threads);
+                try {
+                    List<Future<WorkOutcome>> futures = new ArrayList<>(total - 1);
+                    for (int i = 1; i < total; i++) {
+                        futures.add(pool.submit(tasks.get(i)));
+                    }
+                    for (Future<WorkOutcome> future : futures) {
+                        try {
+                            outcomes.add(future.get());
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new ParityException("sweep batch interrupted", e);
+                        } catch (ExecutionException e) {
+                            throw new ParityException("unexpected sweep worker failure: " + e.getCause(), e.getCause());
+                        }
+                    }
+                } finally {
+                    pool.shutdownNow();
+                }
+            }
+        }
+
+        outcomes.sort(Comparator.comparingInt(WorkOutcome::index));
+        List<String> manifestEntries = new ArrayList<>();
+        List<String> failures = new ArrayList<>();
+        int succeeded = 0;
+        int skipped = 0;
+        for (WorkOutcome o : outcomes) {
+            if (o.failure() != null) {
+                failures.add(o.failure());
+            } else {
+                manifestEntries.add(o.manifestLine());
+                if (o.skipped()) {
+                    skipped++;
+                } else {
+                    succeeded++;
+                }
+            }
+        }
+        writeManifest(outDir, manifestEntries);
+        Path failuresPath = outDir.resolve("failures.txt");
+        if (!failures.isEmpty()) {
+            Files.writeString(failuresPath, String.join("\n", failures) + "\n");
+        } else {
+            Files.deleteIfExists(failuresPath);
+        }
+        return new BatchSummary(total, succeeded, skipped, Collections.unmodifiableList(failures));
+    }
+
+    private static ParityReport generateWithIndex(String target, long seed, Path outDir, Path resDir,
+                                                  long timeoutMillis, Map<String, Path> cardScripts,
+                                                  Map<String, Integer> commander,
+                                                  String opponentDeckSpec) throws ParityException, IOException {
+        Map<String, Integer> targetMain = basicLands();
+        targetMain.merge(target, 1, Integer::sum);
+        String targetDeckSpec = DckToDeckSpec.buildDeckspec(cardScripts, "Sweep Player", commander, targetMain);
+
+        String entryName = entryDirName(target, seed);
         Path entryDir = outDir.resolve(entryName);
         Files.createDirectories(entryDir);
 
@@ -159,6 +349,46 @@ public final class SweepReportGenerator {
                 null, "sweep", true, resDir, timeoutMillis, false, DEFAULT_AI_PROMPT_CAP, target));
         Files.writeString(entryDir.resolve("report.txt"), report.serialize());
         return report;
+    }
+
+    static List<String> listAllCardNames(Path cardsDir) throws IOException {
+        List<String> names = new ArrayList<>(DckToDeckSpec.indexCardScripts(cardsDir).keySet());
+        names.sort(String.CASE_INSENSITIVE_ORDER);
+        return names;
+    }
+
+    static List<String> readTargetsFile(Path targetsFile) throws IOException {
+        List<String> names = new ArrayList<>();
+        for (String raw : Files.readAllLines(targetsFile)) {
+            String line = raw.trim();
+            if (!line.isEmpty() && !line.startsWith("#")) {
+                names.add(line);
+            }
+        }
+        return names;
+    }
+
+    static List<String> sliceTargets(List<String> all, int offset, int limit) {
+        if (offset >= all.size()) {
+            return List.of();
+        }
+        int end = (int) Math.min((long) all.size(), (long) offset + limit);
+        return all.subList(offset, end);
+    }
+
+    private static void writeManifest(Path outDir, List<String> entries) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# forge-baseline sweep manifest\n");
+        sb.append("version=1\n");
+        sb.append("count=").append(entries.size()).append('\n');
+        for (String line : entries) {
+            sb.append(line).append('\n');
+        }
+        Files.writeString(outDir.resolve("manifest.txt"), sb.toString());
+    }
+
+    static String entryDirName(String target, long seed) {
+        return String.format("sweep-%s-seed-%d", slug(target), seed);
     }
 
     /** The fixed 19 basic-land ramp shared by both sweep players. */
@@ -194,8 +424,14 @@ public final class SweepReportGenerator {
 
     private static void printUsage() {
         System.out.println("""
-                usage: SweepReportGenerator --target <card name> --seed <n>
-                                            --out-dir <dir> --res-dir <res>
+                usage:
+                  Single card:
+                    SweepReportGenerator --target <card name> --seed <n>
+                                         --out-dir <dir> --res-dir <res>
+                  Batched sweep:
+                    SweepReportGenerator (--targets-file <file> | --all-cards)
+                                         --seed <base-seed> --out-dir <dir> --res-dir <res>
+                                         [--offset <n>] [--limit <n>] [--threads <n>] [--resume]
                 """);
     }
 }

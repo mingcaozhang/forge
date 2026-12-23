@@ -41,8 +41,8 @@ public final class RustGameLauncher implements AutoCloseable {
     RustGameLauncher(final IGuiGame gui, final RustClient client, final Runnable onMatchOver) {
         this.gui = gui;
         this.client = client;
-        this.session = new RustGameSession(client, gui);
         this.controller = new RustGameController(client);
+        this.session = new RustGameSession(client, gui, controller);
         this.onMatchOver = onMatchOver;
     }
 
