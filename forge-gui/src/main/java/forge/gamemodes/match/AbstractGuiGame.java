@@ -737,6 +737,8 @@ public abstract class AbstractGuiGame implements IGuiGame, IMayViewCards, IHasFo
         for (final IGameController c : getOriginalGameControllers()) {
             if (c instanceof forge.gamemodes.net.client.NetGameController nc) {
                 nc.seedYieldStateOnHost(skipPhases);
+            } else if (c instanceof forge.gamemodes.net.rust.RustGameController rc) {
+                rc.seedYieldStateOnHost(skipPhases);
             }
         }
     }

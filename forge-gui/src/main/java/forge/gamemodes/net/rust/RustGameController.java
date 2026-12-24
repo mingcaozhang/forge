@@ -193,7 +193,7 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void reorderHand(final CardView card, final int index) {
-        sendAction(objectAction("ReorderHand", fields(
+        sendControlAction(objectAction("ReorderHand", fields(
                 new String[]{"card", "index"},
                 new JsonElement[]{new JsonPrimitive(card.getId()), new JsonPrimitive(index)}
         )));
@@ -238,6 +238,15 @@ public final class RustGameController implements IGameController {
         sendYieldUpdateToServer(update);
     }
 
+    /**
+     * Ships the GUI's initial skip-phase pill states and persistent yield prefs
+     * to the Rust server in one {@code SeedFromClient} message without clearing
+     * the active prompt UI.
+     */
+    public void seedYieldStateOnHost(final Map<PlayerView, EnumSet<PhaseType>> skipPhases) {
+        sendYieldUpdateToServer(new YieldUpdate.SeedFromClient(yieldController.buildClientSnapshot(skipPhases)));
+    }
+
     @Override
     public void setYieldPref(final FPref pref, final String value) {
         sendYieldUpdateToServer(new YieldUpdate.SetYieldPref(pref, value));
@@ -256,8 +265,16 @@ public final class RustGameController implements IGameController {
         client.sendAction(action);
     }
 
+    /**
+     * Sends a non-prompt-consuming control update (phase-stop toggle, yield
+     * seed, hand reorder) without clearing the currently displayed prompt UI.
+     */
+    private void sendControlAction(final JsonElement action) {
+        client.sendAction(action);
+    }
+
     private void sendYieldUpdateToServer(final YieldUpdate update) {
-        sendAction(objectAction("Yield", fields(
+        sendControlAction(objectAction("Yield", fields(
                 new String[]{"update"},
                 new JsonElement[]{yieldActionPayload(update)}
         )));

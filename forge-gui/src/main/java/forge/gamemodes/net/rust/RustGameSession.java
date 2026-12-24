@@ -59,6 +59,7 @@ public final class RustGameSession implements AutoCloseable {
     private int lastTurn = -1;
     private PhaseType lastPhase;
     private int lastActivePlayerId = -1;
+    private List<Integer> lastStackIds = List.of();
     private String outcome;
     private String error;
     private JsonObject pendingPrompt;
@@ -123,7 +124,7 @@ public final class RustGameSession implements AutoCloseable {
         viewOpened = true;
     }
 
-    /** Updates the turn header ("T:N [Commander]") and active phase pill when game state advances. */
+    /** Updates the turn header ("T:N [Commander]"), active phase pill, and stack panel when game state advances. */
     public void syncMatchChrome() {
         if (!viewOpened || gameView == null) {
             return;
@@ -143,6 +144,16 @@ public final class RustGameSession implements AutoCloseable {
             lastPhase = phase;
             lastActivePlayerId = activeId;
             gui.updatePhase(false);
+        }
+        final List<Integer> stackIds = new ArrayList<>();
+        for (final StackItemView item : gameView.getStack()) {
+            if (item != null) {
+                stackIds.add(item.getId());
+            }
+        }
+        if (!stackIds.equals(lastStackIds)) {
+            lastStackIds = stackIds;
+            gui.updateStack();
         }
     }
 
@@ -242,7 +253,9 @@ public final class RustGameSession implements AutoCloseable {
                 final int effectiveMax = maxCount > 0 ? maxCount : Math.max(1, cards.size());
                 gui.setSelection(new Selection(cards, minCount, effectiveMax, targets, List.of(), cards));
                 gui.showPromptMessage(human, messageText);
-                gui.updateButtons(human, true, true, true);
+                final boolean canOk = optional || minCount == 0;
+                final boolean canCancel = !optional || minCount > 0;
+                gui.updateButtons(human, canOk, canCancel, canOk);
             }
             case "SELECT_PLAYER" -> {
                 final List<TrackableObject> targets = resolvePlayerCandidates(prompt);
@@ -276,7 +289,7 @@ public final class RustGameSession implements AutoCloseable {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
-                gui.updateButtons(human, true, optional, true);
+                gui.updateButtons(human, true, false, true);
             }
             case "SELECT_ABILITY", "CHOOSE_MODE" -> {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());

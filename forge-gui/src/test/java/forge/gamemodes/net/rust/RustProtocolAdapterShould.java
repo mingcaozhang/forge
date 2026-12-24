@@ -464,6 +464,73 @@ public class RustProtocolAdapterShould {
         }
     }
 
+    @Test
+    public void yieldAndReorderControlActionsDoNotClearPromptUi() throws IOException {
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(""), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final int[] hookCalls = {0};
+            controller.setOnActionSent(() -> hookCalls[0]++);
+            final Tracker tracker = new Tracker();
+            final PlayerView human = new PlayerView(0, tracker);
+            final CardView card = new CardView(10, tracker);
+
+            controller.seedYieldStateOnHost(Map.of(human, java.util.EnumSet.of(PhaseType.UPKEEP, PhaseType.DRAW)));
+            final JsonObject seed = actionObject(output).getAsJsonObject("update").getAsJsonObject("SeedFromClient");
+            assertThat(seed.getAsJsonObject("snapshot").getAsJsonObject("skipPhases").getAsJsonArray("0")).hasSize(2);
+
+            controller.sendYieldUpdate(new forge.gamemodes.match.YieldUpdate.SkipPhase(human, PhaseType.MAIN2, false));
+            final JsonObject skip = actionObject(output).getAsJsonObject("update").getAsJsonObject("SkipPhase");
+            assertThat(skip.get("phase").getAsString()).isEqualTo("MAIN2");
+            assertThat(skip.get("skip").getAsBoolean()).isFalse();
+
+            controller.reorderHand(card, 1);
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+
+            assertThat(hookCalls[0]).isEqualTo(0);
+        }
+    }
+
+    @Test
+    public void syncMatchChromeUpdatesStackAndSurfacePromptGuardsCancelButton() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int csvKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CSV, 10 * 16);
+        final int stackItemKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_STACK_ITEM_VIEW, 100);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"MAIN1","PlayerTurn":1,"Players":[0,1],"Stack":[100],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Owner":1,"Controller":1,"Zone":"Stack"},"%d":{"Name":"Grizzly Bears","OracleName":"Grizzly Bears","Type":"Creature Bear","ManaCost":"1 G"},"%d":{"SourceCard":10,"ActivatingPlayer":1,"Description":"Grizzly Bears","Key":"Grizzly Bears","Ability":false}},"prompt":{"kind":"CONFIRM","playerId":0,"message":"Grizzly Bears is on the stack — press Ok to pass priority","optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"MAIN1","PlayerTurn":0,"Players":[0,1],"Stack":[],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Owner":1,"Controller":1,"Zone":"Battlefield"},"%d":{"Name":"Grizzly Bears","OracleName":"Grizzly Bears","Type":"Creature Bear","ManaCost":"1 G"}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Choose target","cardCandidates":[10],"minCount":1,"maxCount":1,"optional":false}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, csvKey, stackItemKey, ROOT_KEY, p0Key, p1Key, cardKey, csvKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.syncMatchChrome();
+            session.surfacePrompt();
+
+            final PlayerView human = session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
+            assertThat(session.getGameView().getStack()).hasSize(1);
+            Mockito.verify(gui, Mockito.times(1)).updateStack();
+            Mockito.verify(gui).updateButtons(human, true, false, true);
+
+            // Second snapshot clears the stack and prompts for a required target (Cancel enabled, OK disabled)
+            session.applyNextLine();
+            session.syncMatchChrome();
+            session.surfacePrompt();
+
+            assertThat(session.getGameView().getStack()).isEmpty();
+            Mockito.verify(gui, Mockito.times(2)).updateStack();
+            Mockito.verify(gui).updateButtons(human, false, true, false);
+        }
+    }
+
     private static JsonObject parse(final String line) {
         return JsonParser.parseString(line).getAsJsonObject();
     }
