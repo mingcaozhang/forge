@@ -248,7 +248,51 @@ final class RustStateDecoder {
         if (type == TrackableTypes.ManaMapType) {
             return manaMap(value);
         }
+        if (type == TrackableTypes.CombatViewType) {
+            return combatData(value);
+        }
         return null;
+    }
+
+    /**
+     * Decodes the CombatView property payload (one band per declared attacker,
+     * in the {@link DeltaPacket.CombatData} wire shape) into a CombatData that
+     * {@code AbstractGuiGame.resolveFromNetwork} turns back into a CombatView.
+     */
+    private static DeltaPacket.CombatData combatData(final JsonElement value) {
+        List<List<Integer>> bandAttackerIds = new ArrayList<>();
+        List<int[]> bandDefenderRefs = new ArrayList<>();
+        List<List<Integer>> bandBlockerIds = new ArrayList<>();
+        List<List<Integer>> bandPlannedBlockerIds = new ArrayList<>();
+        if (value.isJsonObject()) {
+            JsonObject combat = value.getAsJsonObject();
+            for (JsonElement band : jsonArray(combat, "bandAttackerIds")) {
+                bandAttackerIds.add(intList(band));
+            }
+            for (JsonElement ref : jsonArray(combat, "bandDefenderRefs")) {
+                List<Integer> pair = intList(ref);
+                // {typeMarker, id}: 0=CardView, 1=PlayerView. Malformed refs fall
+                // back to the <Nothing> placeholder (id -1) the native decoder uses.
+                bandDefenderRefs.add(pair.size() == 2
+                        ? new int[]{pair.get(0), pair.get(1)}
+                        : new int[]{1, -1});
+            }
+            for (JsonElement band : jsonArray(combat, "bandBlockerIds")) {
+                bandBlockerIds.add(band.isJsonArray() ? intList(band) : null);
+            }
+            for (JsonElement band : jsonArray(combat, "bandPlannedBlockerIds")) {
+                bandPlannedBlockerIds.add(band.isJsonArray() ? intList(band) : null);
+            }
+        }
+        return new DeltaPacket.CombatData(bandAttackerIds, bandDefenderRefs, bandBlockerIds, bandPlannedBlockerIds);
+    }
+
+    private static Iterable<JsonElement> jsonArray(final JsonObject object, final String field) {
+        JsonElement array = object.get(field);
+        if (array != null && array.isJsonArray()) {
+            return array.getAsJsonArray();
+        }
+        return List.of();
     }
 
     private static List<Integer> intList(final JsonElement value) {

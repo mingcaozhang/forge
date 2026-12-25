@@ -8,9 +8,11 @@ import forge.card.CardTypeView;
 import forge.card.ColorSet;
 import forge.card.ICardFace;
 import forge.card.mana.ManaCost;
+import forge.game.GameEntityView;
 import forge.game.GameType;
 import forge.game.GameView;
 import forge.game.card.CardView;
+import forge.game.combat.CombatView;
 import forge.game.phase.PhaseType;
 import forge.game.player.PlayerView;
 import forge.game.spellability.StackItemView;
@@ -65,6 +67,7 @@ public final class RustGameSession implements AutoCloseable {
     private PhaseType lastPhase;
     private int lastActivePlayerId = -1;
     private List<Integer> lastStackIds = List.of();
+    private List<String> lastCombatSignature;
     private String outcome;
     private String error;
     private JsonObject pendingPrompt;
@@ -160,6 +163,45 @@ public final class RustGameSession implements AutoCloseable {
             lastStackIds = stackIds;
             gui.updateStack();
         }
+        final List<String> combatSignature = combatSignature(gameView.getCombat());
+        if (combatSignature != null && !combatSignature.equals(lastCombatSignature)) {
+            lastCombatSignature = combatSignature;
+            gui.showCombat();
+        }
+    }
+
+    /**
+     * Stable per-attacker summary of the decoded combat bands (attacker id,
+     * defender ref, blockers, planned blockers, each id-sorted) so re-decoding
+     * an identical CombatView does not repaint. Null until a CombatView has
+     * been decoded, and empty outside combat.
+     */
+    private static List<String> combatSignature(final CombatView combat) {
+        if (combat == null) {
+            return null;
+        }
+        final List<CardView> attackers = new ArrayList<>();
+        combat.getAttackers().forEach(attackers::add);
+        attackers.sort((a, b) -> Integer.compare(a.getId(), b.getId()));
+        final List<String> signature = new ArrayList<>();
+        for (final CardView attacker : attackers) {
+            final GameEntityView defender = combat.getDefender(attacker);
+            signature.add(attacker.getId()
+                    + "->" + (defender == null ? "?" : (defender instanceof CardView ? "c" : "p") + defender.getId())
+                    + " b" + cardIds(combat.getBlockers(attacker))
+                    + " p" + cardIds(combat.getPlannedBlockers(attacker)));
+        }
+        return signature;
+    }
+
+    private static String cardIds(final Iterable<CardView> cards) {
+        if (cards == null) {
+            return "-";
+        }
+        final List<Integer> ids = new ArrayList<>();
+        cards.forEach(card -> ids.add(card.getId()));
+        ids.sort(Integer::compare);
+        return ids.toString();
     }
 
     public GameView getGameView() {

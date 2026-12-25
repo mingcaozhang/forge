@@ -758,6 +758,77 @@ public class RustProtocolAdapterShould {
         }
     }
 
+    @Test
+    public void combatViewPropertyDecodesIntoCombatDataBands() {
+        final JsonObject snapshot = parse(String.format("""
+                {"sequenceNumber":1,"objects":{"%d":{"Turn":1,"Phase":"DeclareAttackers","CombatView":{"bandAttackerIds":[[10],[11]],"bandDefenderRefs":[[1,1],[1,1]],"bandBlockerIds":[[12],null],"bandPlannedBlockerIds":[[13],null]}}}}
+                """, ROOT_KEY));
+        final DeltaPacket packet = RustStateDecoder.decodeSnapshot(snapshot);
+        final DeltaPacket.CombatData data =
+                (DeltaPacket.CombatData) packet.getNewObjects().get(ROOT_KEY).get(TrackableProperty.CombatView);
+        assertThat(data.bandAttackerIds).containsExactly(List.of(10), List.of(11));
+        assertThat(data.bandDefenderRefs).hasSize(2);
+        assertThat(data.bandDefenderRefs.get(0)).containsExactly(1, 1);
+        assertThat(data.bandDefenderRefs.get(1)).containsExactly(1, 1);
+        assertThat(data.bandBlockerIds).containsExactly(List.of(12), null);
+        assertThat(data.bandPlannedBlockerIds).containsExactly(List.of(13), null);
+
+        // Outside combat the engine emits empty lists: decode to an empty CombatData.
+        final JsonObject empty = parse(String.format("""
+                {"sequenceNumber":2,"objects":{"%d":{"Turn":1,"CombatView":{"bandAttackerIds":[],"bandDefenderRefs":[],"bandBlockerIds":[],"bandPlannedBlockerIds":[]}}}}
+                """, ROOT_KEY));
+        final DeltaPacket.CombatData emptyData = (DeltaPacket.CombatData)
+                RustStateDecoder.decodeSnapshot(empty).getNewObjects().get(ROOT_KEY).get(TrackableProperty.CombatView);
+        assertThat(emptyData.bandAttackerIds).isEmpty();
+        assertThat(emptyData.bandDefenderRefs).isEmpty();
+        assertThat(emptyData.bandBlockerIds).isEmpty();
+        assertThat(emptyData.bandPlannedBlockerIds).isEmpty();
+    }
+
+    @Test
+    public void syncMatchChromeShowsCombatOnlyWhenBandsChange() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int blockerKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 12);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"DeclareAttackers","PlayerTurn":1,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[[10]],"bandDefenderRefs":[[1,1]],"bandBlockerIds":[null],"bandPlannedBlockerIds":[null]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Owner":1,"Controller":1,"Zone":"Battlefield","Attacking":true}}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"%d":{"Turn":2,"Phase":"DeclareBlockers","PlayerTurn":1,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[[10]],"bandDefenderRefs":[[1,1]],"bandBlockerIds":[null],"bandPlannedBlockerIds":[null]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Owner":1,"Controller":1,"Zone":"Battlefield","Attacking":true}}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"%d":{"Turn":2,"Phase":"DeclareBlockers","PlayerTurn":1,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[[10]],"bandDefenderRefs":[[1,1]],"bandBlockerIds":[[12]],"bandPlannedBlockerIds":[[12]]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[12]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Owner":1,"Controller":1,"Zone":"Battlefield","Attacking":true},"%d":{"Owner":0,"Controller":0,"Zone":"Battlefield"}}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, ROOT_KEY, p0Key, p1Key, cardKey, ROOT_KEY, p0Key, p1Key, cardKey, blockerKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.syncMatchChrome();
+
+            final GameView gv = session.getGameView();
+            final CardView bear = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            final PlayerView ai = session.getTracker().getObj(TrackableTypes.PlayerViewType, 1);
+            assertThat(gv.getCombat().getNumAttackers()).isEqualTo(1);
+            assertThat(gv.getCombat().getDefender(bear)).isSameAs(ai);
+            Mockito.verify(gui).showCombat();
+
+            // An identical CombatView re-decoded on a later snapshot must not repaint.
+            session.applyNextLine();
+            session.syncMatchChrome();
+            Mockito.verify(gui, Mockito.times(1)).showCombat();
+
+            // A blocker joining the band changes the signature: repaint and expose the blocker.
+            session.applyNextLine();
+            session.syncMatchChrome();
+            final CardView blocker = session.getTracker().getObj(TrackableTypes.CardViewType, 12);
+            assertThat(gv.getCombat().isBlocking(blocker)).isTrue();
+            Mockito.verify(gui, Mockito.times(2)).showCombat();
+        }
+    }
+
     private static JsonObject parse(final String line) {
         return JsonParser.parseString(line).getAsJsonObject();
     }
