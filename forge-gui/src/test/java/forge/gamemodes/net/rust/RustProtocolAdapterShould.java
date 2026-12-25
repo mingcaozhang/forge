@@ -4,6 +4,8 @@ import com.google.common.collect.Multiset;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import forge.game.GameLogEntry;
+import forge.game.GameLogEntryType;
 import forge.game.GameView;
 import forge.game.card.CardView;
 import forge.game.card.CounterEnumType;
@@ -881,6 +883,75 @@ public class RustProtocolAdapterShould {
             final KeywordCollectionView hostKeywords =
                     (KeywordCollectionView) host.getProps().get(TrackableProperty.Keywords);
             assertThat(hostKeywords.contains(Keyword.FLYING)).isTrue();
+        }
+    }
+
+    @Test
+    public void snapshotLogEntriesPopulateGameLogAndResolveSourceCards() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Grizzly Bears","Owner":0,"Controller":0,"Zone":"Battlefield"}},"logEntries":["TURN|-1|Turn 1, Alice's turn","DAMAGE|10|Grizzly Bears took 2 damage","BOGUS_TYPE|-1|Unknown types are skipped","MALFORMED"]}
+                """, ROOT_KEY, p0Key, p1Key, cardKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+
+            final List<GameLogEntry> entries = session.getGameView().getGameLog().getAllEntries();
+            assertThat(entries).hasSize(2);
+            assertThat(entries.get(0).type()).isEqualTo(GameLogEntryType.TURN);
+            assertThat(entries.get(0).message()).isEqualTo("Turn 1, Alice's turn");
+            assertThat(entries.get(0).sourceCard()).isNull();
+            assertThat(entries.get(1).type()).isEqualTo(GameLogEntryType.DAMAGE);
+            assertThat(entries.get(1).message()).isEqualTo("Grizzly Bears took 2 damage");
+            assertThat(entries.get(1).sourceCard())
+                    .isSameAs(session.getTracker().getObj(TrackableTypes.CardViewType, 10));
+        }
+    }
+
+    @Test
+    public void deltaLogEntriesAppendToGameLogAndNotifyObservers() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Grizzly Bears","Owner":0,"Controller":0,"Zone":"Battlefield"}}}
+                {"line":"delta","version":2,"sequenceNumber":1,"objectDeltas":{},"newObjects":{},"logEntries":["LIFE|-1|Alice gained 2 life","LAND|10|Alice plays Mountain|with a pipe in the message"]}
+                """, ROOT_KEY, p0Key, p1Key, cardKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            assertThat(session.getGameView().getGameLog().size()).isZero();
+
+            final int[] notifications = {0};
+            session.getGameView().getGameLog().addObserver((o, arg) -> notifications[0]++);
+            session.applyNextLine();
+
+            final List<GameLogEntry> entries = session.getGameView().getGameLog().getAllEntries();
+            assertThat(entries).hasSize(2);
+            assertThat(entries.get(0).type()).isEqualTo(GameLogEntryType.LIFE);
+            assertThat(entries.get(0).message()).isEqualTo("Alice gained 2 life");
+            assertThat(entries.get(0).sourceCard()).isNull();
+            assertThat(entries.get(1).type()).isEqualTo(GameLogEntryType.LAND);
+            assertThat(entries.get(1).message()).isEqualTo("Alice plays Mountain|with a pipe in the message");
+            assertThat(entries.get(1).sourceCard())
+                    .isSameAs(session.getTracker().getObj(TrackableTypes.CardViewType, 10));
+            assertThat(notifications[0]).isEqualTo(2);
         }
     }
 

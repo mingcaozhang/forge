@@ -9,6 +9,9 @@ import forge.card.ColorSet;
 import forge.card.ICardFace;
 import forge.card.mana.ManaCost;
 import forge.game.GameEntityView;
+import forge.game.GameLog;
+import forge.game.GameLogEntry;
+import forge.game.GameLogEntryType;
 import forge.game.GameType;
 import forge.game.GameView;
 import forge.game.card.CardView;
@@ -237,6 +240,7 @@ public final class RustGameSession implements AutoCloseable {
         DeltaPacket packet = RustStateDecoder.decodeSnapshot(payload, tracker);
         applyRealCardIdentity(packet);
         gui.applyDelta(packet);
+        applyLogEntries(payload);
         lastSequence = packet.getSequenceNumber();
         pendingPrompt = extractPrompt(payload);
         // Snapshots replace the full board each turn, so re-drive setGameView to
@@ -251,6 +255,7 @@ public final class RustGameSession implements AutoCloseable {
         DeltaPacket packet = RustStateDecoder.decodeDelta(payload);
         applyRealCardIdentity(packet);
         gui.applyDelta(packet);
+        applyLogEntries(payload);
         lastSequence = packet.getSequenceNumber();
         pendingPrompt = null;
         // Re-driving setGameView (same view instance) makes the match screen run
@@ -258,6 +263,52 @@ public final class RustGameSession implements AutoCloseable {
         // with the updated trackable collections. The observer-driven zone count
         // labels update on their own, but the CardPanel areas only refresh here.
         gui.setGameView(gameView);
+    }
+
+    /**
+     * Ingests the once-only {@code logEntries} wire channel (each entry formatted
+     * {@code "<TYPE>|<sourceCardId or -1>|<message>"}) into the game view's log so
+     * the desktop VLog panel fills and updates live. Unknown entry types and
+     * malformed lines are skipped rather than failing the match.
+     */
+    private void applyLogEntries(final JsonObject payload) {
+        if (gameView == null) {
+            return;
+        }
+        final GameLog gameLog = gameView.getGameLog();
+        if (gameLog == null) {
+            return;
+        }
+        final JsonElement entries = payload.get("logEntries");
+        if (entries == null || !entries.isJsonArray()) {
+            return;
+        }
+        for (final JsonElement entry : entries.getAsJsonArray()) {
+            if (!entry.isJsonPrimitive()) {
+                continue;
+            }
+            // Split on the first two '|' only — the message itself may contain '|'.
+            final String[] parts = entry.getAsString().split("\\|", 3);
+            if (parts.length < 3) {
+                continue;
+            }
+            final GameLogEntryType type;
+            try {
+                type = GameLogEntryType.valueOf(parts[0]);
+            } catch (IllegalArgumentException e) {
+                continue;
+            }
+            final int sourceCardId;
+            try {
+                sourceCardId = Integer.parseInt(parts[1]);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            final CardView sourceCard = sourceCardId >= 0 && tracker != null
+                    ? tracker.getObj(TrackableTypes.CardViewType, sourceCardId)
+                    : null;
+            gameLog.add(new GameLogEntry(type, parts[2], sourceCard));
+        }
     }
 
     /**

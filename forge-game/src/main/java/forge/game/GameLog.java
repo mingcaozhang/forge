@@ -63,7 +63,7 @@ public class GameLog extends Observable implements Serializable {
         add(new GameLogEntry(type, message));
     }
 
-    void add(GameLogEntry entry) {
+    public void add(GameLogEntry entry) {
         synchronized (log) {
             log.add(entry);
         }
