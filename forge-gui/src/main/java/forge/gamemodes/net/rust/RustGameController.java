@@ -35,6 +35,7 @@ public final class RustGameController implements IGameController {
     private volatile java.util.Set<Integer> allowedCardIds;
     private volatile java.util.Set<Integer> allowedPlayerIds;
     private volatile java.util.Set<Integer> allowedStackItemIds;
+    private volatile PlayerView endTurnPlayer;
 
     public RustGameController(final RustClient client) {
         this.client = client;
@@ -57,6 +58,23 @@ public final class RustGameController implements IGameController {
         this.allowedCardIds = cards;
         this.allowedPlayerIds = players;
         this.allowedStackItemIds = stackItems;
+    }
+
+    /**
+     * Arms the pass-priority "End Turn" state: while armed, {@link
+     * #selectButtonCancel()} dispatches {@code SetAutoPassUntilEndOfTurn(true)}
+     * for the given player followed by {@code Ok} (pass priority) instead of a
+     * stray {@code Cancel}, mirroring native Java's
+     * {@code InputPassPriority.onCancel} → {@code autoPassUntilEndOfTurn}.
+     * The session clears the arm when a new prompt surfaces.
+     */
+    void armEndTurnOnCancel(final PlayerView player) {
+        this.endTurnPlayer = player;
+    }
+
+    /** Disarms the pass-priority "End Turn" state (stale after the next prompt or action). */
+    void clearEndTurnOnCancel() {
+        this.endTurnPlayer = null;
     }
 
     @Override
@@ -117,6 +135,13 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void selectButtonCancel() {
+        final PlayerView endTurnPlayer = this.endTurnPlayer;
+        if (endTurnPlayer != null) {
+            this.endTurnPlayer = null;
+            sendYieldUpdate(new YieldUpdate.SetAutoPassUntilEndOfTurn(endTurnPlayer, true));
+            sendAction(unitAction("Ok"));
+            return;
+        }
         sendAction(unitAction("Cancel"));
     }
 

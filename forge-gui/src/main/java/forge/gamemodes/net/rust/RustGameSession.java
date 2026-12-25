@@ -222,6 +222,11 @@ public final class RustGameSession implements AutoCloseable {
         if (tracker == null) {
             return;
         }
+        // A new prompt (or the absence of one) invalidates any armed pass-priority
+        // "End Turn" state from a previous prompt.
+        if (controller != null) {
+            controller.clearEndTurnOnCancel();
+        }
         final JsonObject prompt = pendingPrompt;
         pendingPrompt = null;
         if (prompt == null) {
@@ -253,9 +258,23 @@ public final class RustGameSession implements AutoCloseable {
                 final int effectiveMax = maxCount > 0 ? maxCount : Math.max(1, cards.size());
                 gui.setSelection(new Selection(cards, minCount, effectiveMax, targets, List.of(), cards));
                 gui.showPromptMessage(human, messageText);
-                final boolean canOk = optional || minCount == 0;
-                final boolean canCancel = !optional || minCount > 0;
-                gui.updateButtons(human, canOk, canCancel, canOk);
+                if ("ATTACK".equals(kind) || "BLOCK".equals(kind)) {
+                    // Staged attackers/blockers can be recalled with Cancel ("Call
+                    // Back"), mirroring the native InputAttack/InputBlock Cancel.
+                    gui.updateButtons(human, "OK", "Call Back", true, true, true);
+                } else if (optional && minCount == 0) {
+                    // Optional pass-priority "you may act" prompt: the second button
+                    // ends the turn (SetAutoPassUntilEndOfTurn + Ok) instead of being
+                    // a stray Cancel, mirroring native InputPassPriority's End Turn.
+                    gui.updateButtons(human, "OK", "End Turn", true, true, true);
+                    if (controller != null) {
+                        controller.armEndTurnOnCancel(human);
+                    }
+                } else {
+                    final boolean canOk = optional || minCount == 0;
+                    final boolean canCancel = !optional || minCount > 0;
+                    gui.updateButtons(human, canOk, canCancel, canOk);
+                }
             }
             case "SELECT_PLAYER" -> {
                 final List<TrackableObject> targets = resolvePlayerCandidates(prompt);
@@ -289,7 +308,19 @@ public final class RustGameSession implements AutoCloseable {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
-                gui.updateButtons(human, true, false, true);
+                final List<String> confirmLabels = resolveStringCandidates(prompt);
+                if (confirmLabels.size() >= 2) {
+                    // Engine-driven optional trigger (May): the fixed Yes/No pool
+                    // renders on the buttons; Yes = Ok resolves, No = Cancel skips.
+                    gui.updateButtons(human, confirmLabels.get(0), confirmLabels.get(1), true, true, true);
+                } else {
+                    // Pass-priority Confirm stop: no candidate pool, so the second
+                    // button ends the turn (SetAutoPassUntilEndOfTurn + Ok).
+                    gui.updateButtons(human, "OK", "End Turn", true, true, true);
+                    if (controller != null) {
+                        controller.armEndTurnOnCancel(human);
+                    }
+                }
             }
             case "SELECT_ABILITY", "CHOOSE_MODE" -> {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
@@ -447,6 +478,9 @@ public final class RustGameSession implements AutoCloseable {
     /** Clears any visible prompt and disables the OK/Cancel buttons. */
     public void clearPromptUi() {
         updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
+        if (controller != null) {
+            controller.clearEndTurnOnCancel();
+        }
         if (tracker == null) {
             return;
         }

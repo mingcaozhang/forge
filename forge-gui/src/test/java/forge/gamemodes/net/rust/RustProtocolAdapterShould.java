@@ -353,6 +353,131 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
+    public void passPriorityPromptsShowEndTurnAndCancelEndsTurnUntilNewPrompt() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CONFIRM","playerId":0,"message":"Grizzly Bears is on the stack — press Ok to pass priority","optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"You may act","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CONFIRM","playerId":0,"message":"May you gain 1 life?","optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":3,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40}},"prompt":{"kind":"SELECT_PLAYER","playerId":0,"message":"Choose a target","playerCandidates":[1],"minCount":1,"maxCount":1,"optional":false}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            // 1. Pass-priority CONFIRM (no candidate pool): OK + End Turn, both enabled.
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "End Turn", true, true, true);
+
+            // Cancel in the End-Turn state arms SetAutoPassUntilEndOfTurn(true) + Ok (pass priority).
+            controller.selectButtonCancel();
+            List<String> written = lines(output);
+            assertThat(written).hasSize(2);
+            JsonObject autoPass = parse(written.get(0)).getAsJsonObject("action")
+                    .getAsJsonObject("Yield").getAsJsonObject("update").getAsJsonObject("SetAutoPassUntilEndOfTurn");
+            assertThat(autoPass.get("player").getAsInt()).isEqualTo(0);
+            assertThat(autoPass.get("active").getAsBoolean()).isTrue();
+            assertThat(parse(written.get(1)).get("action").getAsString()).isEqualTo("Ok");
+            output.getBuffer().setLength(0);
+
+            // The arm is cleared once sent: the next Cancel is a stray Cancel again.
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+
+            // 2. Optional pass-priority SELECT_CARD (minCount 0) gets the same End Turn treatment.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.times(2)).updateButtons(human, "OK", "End Turn", true, true, true);
+            controller.selectButtonCancel();
+            written = lines(output);
+            assertThat(written).hasSize(2);
+            autoPass = parse(written.get(0)).getAsJsonObject("action")
+                    .getAsJsonObject("Yield").getAsJsonObject("update").getAsJsonObject("SetAutoPassUntilEndOfTurn");
+            assertThat(autoPass.get("active").getAsBoolean()).isTrue();
+            assertThat(parse(written.get(1)).get("action").getAsString()).isEqualTo("Ok");
+            output.getBuffer().setLength(0);
+
+            // 3. A fresh pass-priority CONFIRM re-arms the End Turn state.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.times(3)).updateButtons(human, "OK", "End Turn", true, true, true);
+
+            // 4. A new non-pass-priority prompt clears the armed End-Turn mode: Cancel stays plain.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, false, true, false);
+            assertThat(output.toString()).isEmpty();
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+            assertThat(output.toString()).isEmpty();
+        }
+    }
+
+    @Test
+    public void confirmWithYesNoCandidatesRendersLabeledButtonsAnsweredWithOkOrCancel() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CONFIRM","playerId":0,"message":"May you gain 2 life?","stringCandidates":["Yes","No"],"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "Yes", "No", true, true, true);
+
+            // Yes = Ok resolves the trigger; No = plain Cancel skips it (no End-Turn arming).
+            controller.selectButtonOk();
+            assertThat(actionLine(output)).isEqualTo("Ok");
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+            assertThat(output.toString()).isEmpty();
+        }
+    }
+
+    @Test
+    public void attackAndBlockPromptsEnableCallBackButtonAndCancelRecallsStaging() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_BLOCKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"BLOCK","playerId":0,"message":"Declare blockers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            // ATTACK: second button enabled as "Call Back" so staged attackers can be recalled.
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Call Back", true, true, true);
+
+            // Cancel recalls the staged attackers — a plain Cancel on the wire (session clears staging).
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+            assertThat(output.toString()).isEmpty();
+
+            // BLOCK: same Call Back recall semantics.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.times(2)).updateButtons(human, "OK", "Call Back", true, true, true);
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+            assertThat(output.toString()).isEmpty();
+        }
+    }
+
+    @Test
     public void decodePascalCasePhasesCardTypeAndManaCost() {
         assertThat(RustStateDecoder.parsePhaseType("Untap")).isEqualTo(PhaseType.UNTAP);
         assertThat(RustStateDecoder.parsePhaseType("Upkeep")).isEqualTo(PhaseType.UPKEEP);
@@ -518,7 +643,8 @@ public class RustProtocolAdapterShould {
             final PlayerView human = session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
             assertThat(session.getGameView().getStack()).hasSize(1);
             Mockito.verify(gui, Mockito.times(1)).updateStack();
-            Mockito.verify(gui).updateButtons(human, true, false, true);
+            // Pass-priority CONFIRM (no candidate pool) now renders the End Turn button.
+            Mockito.verify(gui).updateButtons(human, "OK", "End Turn", true, true, true);
 
             // Second snapshot clears the stack and prompts for a required target (Cancel enabled, OK disabled)
             session.applyNextLine();
