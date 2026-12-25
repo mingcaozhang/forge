@@ -1,10 +1,16 @@
 package forge.gamemodes.net.rust;
 
+import com.google.common.collect.HashMultiset;
+import com.google.common.collect.Multiset;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import forge.card.CardStateName;
 import forge.card.CardType;
 import forge.card.mana.ManaCost;
+import forge.game.card.CounterType;
+import forge.game.keyword.Keyword;
+import forge.game.keyword.KeywordCollectionView;
+import forge.game.keyword.KeywordView;
 import forge.game.phase.PhaseType;
 import forge.game.zone.ZoneType;
 import forge.gamemodes.net.DeltaPacket;
@@ -251,7 +257,72 @@ final class RustStateDecoder {
         if (type == TrackableTypes.CombatViewType) {
             return combatData(value);
         }
+        if (type == TrackableTypes.CounterMapType) {
+            return counterMap(value);
+        }
+        if (type == TrackableTypes.GameEntityViewType) {
+            return gameEntityRef(value);
+        }
+        if (type == TrackableTypes.KeywordCollectionViewType) {
+            return keywordCollection(value);
+        }
         return null;
+    }
+
+    /**
+     * Decodes the Counters property payload ({counterName: count}, e.g. P1P1 /
+     * M1M1 / LOYALTY / POISON) into the Guava multiset the tracker stores.
+     * Unknown names resolve through {@link CounterType#getType(String)} (custom
+     * counters); non-positive counts are skipped.
+     */
+    private static Multiset<CounterType> counterMap(final JsonElement value) {
+        HashMultiset<CounterType> result = HashMultiset.create();
+        if (value.isJsonObject()) {
+            for (Map.Entry<String, JsonElement> entry : value.getAsJsonObject().entrySet()) {
+                CounterType counterType = CounterType.getType(entry.getKey());
+                if (counterType == null || !entry.getValue().isJsonPrimitive()) {
+                    continue;
+                }
+                int count = entry.getValue().getAsInt();
+                if (count > 0) {
+                    result.add(counterType, count);
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Decodes an {@code [typeMarker, id]} entity reference (0=CardView,
+     * 1=PlayerView) into the int[] form {@code resolveFromNetwork} expects for
+     * GameEntityViewType properties such as EntityAttachedTo; malformed refs
+     * are skipped (null) rather than stored bogus.
+     */
+    private static int[] gameEntityRef(final JsonElement value) {
+        if (value.isJsonArray()) {
+            List<Integer> pair = intList(value);
+            if (pair.size() == 2) {
+                return new int[]{pair.get(0), pair.get(1)};
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Decodes the Keywords payload (array of keyword strings, e.g. printed
+     * keywords plus continuous grants) into the KeywordCollectionView the
+     * tracker stores, resolving each string through {@link Keyword#getInstance}.
+     */
+    private static KeywordCollectionView keywordCollection(final JsonElement value) {
+        List<String> keywords = stringList(value);
+        if (keywords.isEmpty()) {
+            return KeywordCollectionView.EMPTY;
+        }
+        List<KeywordView> views = new ArrayList<>(keywords.size());
+        for (String keyword : keywords) {
+            views.add(Keyword.getInstance(keyword).getView());
+        }
+        return new KeywordCollectionView(views);
     }
 
     /**

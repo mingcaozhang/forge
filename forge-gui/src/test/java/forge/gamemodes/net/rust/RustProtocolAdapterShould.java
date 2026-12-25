@@ -1,10 +1,15 @@
 package forge.gamemodes.net.rust;
 
+import com.google.common.collect.Multiset;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import forge.game.GameView;
 import forge.game.card.CardView;
+import forge.game.card.CounterEnumType;
+import forge.game.card.CounterType;
+import forge.game.keyword.Keyword;
+import forge.game.keyword.KeywordCollectionView;
 import forge.game.phase.PhaseType;
 import forge.game.player.PlayerView;
 import forge.game.zone.ZoneType;
@@ -826,6 +831,56 @@ public class RustProtocolAdapterShould {
             final CardView blocker = session.getTracker().getObj(TrackableTypes.CardViewType, 12);
             assertThat(gv.getCombat().isBlocking(blocker)).isTrue();
             Mockito.verify(gui, Mockito.times(2)).showCombat();
+        }
+    }
+
+    @Test
+    public void counterEntityRefAndKeywordPropertiesDecode() {
+        final JsonObject snapshot = parse(String.format("""
+                {"sequenceNumber":1,"objects":{"%d":{"Name":"Granted","Counters":{"P1P1":2,"M1M1":1,"LOYALTY":3},"EntityAttachedTo":[0,5],"Keywords":["Flying","Vigilance"]}}}
+                """, ROOT_KEY));
+        final Map<TrackableProperty, Object> props =
+                RustStateDecoder.decodeSnapshot(snapshot).getNewObjects().get(ROOT_KEY);
+        final Multiset<CounterType> counters = (Multiset<CounterType>) props.get(TrackableProperty.Counters);
+        assertThat(counters.count(CounterEnumType.P1P1)).isEqualTo(2);
+        assertThat(counters.count(CounterEnumType.M1M1)).isEqualTo(1);
+        assertThat(counters.count(CounterEnumType.LOYALTY)).isEqualTo(3);
+        assertThat((int[]) props.get(TrackableProperty.EntityAttachedTo)).containsExactly(0, 5);
+        final KeywordCollectionView keywords = (KeywordCollectionView) props.get(TrackableProperty.Keywords);
+        assertThat(keywords.size()).isEqualTo(2);
+        assertThat(keywords.contains(Keyword.FLYING)).isTrue();
+        assertThat(keywords.contains(Keyword.VIGILANCE)).isTrue();
+    }
+
+    @Test
+    public void countersAndAttachmentsPopulateTrackedViews() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int hostKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int attachedKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 11);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10],"Counters":{"POISON":2}},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Host","Owner":0,"Controller":0,"Zone":"Battlefield","Keywords":["Flying"]},"%d":{"Name":"Granted","Owner":0,"Controller":0,"Zone":"Battlefield","EntityAttachedTo":[0,10],"Counters":{"P1P1":1}}}}
+                """, ROOT_KEY, p0Key, p1Key, hostKey, attachedKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+
+            final PlayerView human = session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
+            final CardView host = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            final CardView attached = session.getTracker().getObj(TrackableTypes.CardViewType, 11);
+            assertThat(human.getCounters(CounterType.getType("POISON"))).isEqualTo(2);
+            assertThat(attached.getEntityAttachedTo()).isSameAs(host);
+            assertThat(attached.getCounters(CounterType.getType("P1P1"))).isEqualTo(1);
+            final KeywordCollectionView hostKeywords =
+                    (KeywordCollectionView) host.getProps().get(TrackableProperty.Keywords);
+            assertThat(hostKeywords.contains(Keyword.FLYING)).isTrue();
         }
     }
 
