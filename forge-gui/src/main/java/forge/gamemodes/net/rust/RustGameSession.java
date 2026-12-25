@@ -14,6 +14,7 @@ import forge.game.card.CardView;
 import forge.game.phase.PhaseType;
 import forge.game.player.PlayerView;
 import forge.game.spellability.StackItemView;
+import forge.game.zone.ZoneType;
 import forge.gamemodes.match.Selection;
 import forge.gamemodes.net.DeltaPacket;
 import forge.gui.interfaces.IGuiGame;
@@ -32,6 +33,10 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class RustGameSession implements AutoCloseable {
 
     private static final int HUMAN_SEAT = 0;
+
+    /** Zones whose cards are clickable on the tabletop; anything else needs a modal picker. */
+    private static final java.util.Set<ZoneType> TABLETOP_ZONES = java.util.Set.of(
+            ZoneType.Hand, ZoneType.Battlefield, ZoneType.Command);
 
     /**
      * Golden-rig names that have no real Forge card of the same name and must be
@@ -258,7 +263,12 @@ public final class RustGameSession implements AutoCloseable {
                 final int effectiveMax = maxCount > 0 ? maxCount : Math.max(1, cards.size());
                 gui.setSelection(new Selection(cards, minCount, effectiveMax, targets, List.of(), cards));
                 gui.showPromptMessage(human, messageText);
-                if ("ATTACK".equals(kind) || "BLOCK".equals(kind)) {
+                if ("SELECT_CARD".equals(kind) && controller != null && hasOffTabletopCandidate(cards)) {
+                    // Candidates hidden in Library/Graveyard/Exile can never receive a
+                    // tabletop click, so answer through a modal card picker instead of
+                    // waiting for clicks that cannot land.
+                    surfaceOffTabletopCardPicker(cards, minCount, maxCount, optional, messageText);
+                } else if ("ATTACK".equals(kind) || "BLOCK".equals(kind)) {
                     // Staged attackers/blockers can be recalled with Cancel ("Call
                     // Back"), mirroring the native InputAttack/InputBlock Cancel.
                     gui.updateButtons(human, "OK", "Call Back", true, true, true);
@@ -322,7 +332,7 @@ public final class RustGameSession implements AutoCloseable {
                     }
                 }
             }
-            case "SELECT_ABILITY", "CHOOSE_MODE" -> {
+            case "SELECT_ABILITY", "CHOOSE_MODE", "CHOOSE_COLOR", "CHOOSE_OPTION", "CHOOSE_NUMBER", "ORDER" -> {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
@@ -367,10 +377,23 @@ public final class RustGameSession implements AutoCloseable {
         final List<String> stringCandidates = resolveStringCandidates(prompt);
         final List<Integer> abilityIds = new ArrayList<>();
         final List<String> labels = new ArrayList<>();
-        if ("CHOOSE_MODE".equals(kind)) {
+        if ("CHOOSE_MODE".equals(kind) || "CHOOSE_COLOR".equals(kind)
+                || "CHOOSE_OPTION".equals(kind) || "ORDER".equals(kind)) {
+            // 1-based index into the string pool answers all of these families.
             for (int i = 0; i < stringCandidates.size(); i++) {
                 abilityIds.add(i + 1);
                 labels.add(stringCandidates.get(i));
+            }
+        } else if ("CHOOSE_NUMBER".equals(kind)) {
+            final JsonElement numbers = prompt.get("numberCandidates");
+            if (numbers != null && numbers.isJsonArray()) {
+                for (final JsonElement number : numbers.getAsJsonArray()) {
+                    if (number.isJsonNull()) {
+                        continue;
+                    }
+                    abilityIds.add(abilityIds.size() + 1);
+                    labels.add(String.valueOf(number.getAsInt()));
+                }
             }
         } else {
             final JsonElement ids = prompt.get("abilityCandidates");
@@ -398,7 +421,40 @@ public final class RustGameSession implements AutoCloseable {
                 return;
             }
         }
-        if (optional && "CHOOSE_MODE".equals(kind)) {
+        if (optional || "ORDER".equals(kind)) {
+            // Ok keeps the default (empty/collected) answer; ORDER never cancels.
+            controller.selectButtonOk();
+        } else {
+            controller.selectButtonCancel();
+        }
+    }
+
+    private static boolean hasOffTabletopCandidate(final List<CardView> cards) {
+        for (final CardView card : cards) {
+            final ZoneType zone = card.getZone();
+            if (zone == null || !TABLETOP_ZONES.contains(zone)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Answers a {@code SELECT_CARD} prompt whose candidates live outside the
+     * clickable tabletop zones (Library/Graveyard/Exile, e.g. a Terramorphic
+     * Expanse fetch or a Scry/Surveil look) through a modal card picker, since
+     * hidden deck cards can never receive a tabletop click.
+     */
+    private void surfaceOffTabletopCardPicker(final List<CardView> cards, final int minCount,
+                                              final int maxCount, final boolean optional,
+                                              final String messageText) {
+        final int effectiveMin = optional ? 0 : Math.max(1, minCount);
+        final int effectiveMax = maxCount > 0 ? Math.min(maxCount, cards.size()) : cards.size();
+        final String title = messageText.isEmpty() ? "Choose a card" : messageText;
+        final List<CardView> picked = gui.getChoices(title, effectiveMin, effectiveMax, cards);
+        if (picked != null && !picked.isEmpty()) {
+            controller.selectCard(picked.get(0), picked.subList(1, picked.size()), null);
+        } else if (optional) {
             controller.selectButtonOk();
         } else {
             controller.selectButtonCancel();

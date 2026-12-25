@@ -7,6 +7,7 @@ import forge.game.GameView;
 import forge.game.card.CardView;
 import forge.game.phase.PhaseType;
 import forge.game.player.PlayerView;
+import forge.game.zone.ZoneType;
 import forge.gamemodes.net.DeltaPacket;
 import forge.gamemodes.net.IRemote;
 import forge.gamemodes.net.ProtocolGuiGame;
@@ -474,6 +475,106 @@ public class RustProtocolAdapterShould {
             controller.selectButtonCancel();
             assertThat(actionLine(output)).isEqualTo("Cancel");
             assertThat(output.toString()).isEmpty();
+        }
+    }
+
+    @Test
+    public void selectCardWithOffTabletopCandidatesOpensModalPickerAndSendsSelectCard() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Search your library","cardCandidates":[10,11],"minCount":1,"maxCount":2,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Choose a creature","cardCandidates":[12],"minCount":1,"maxCount":1,"optional":false}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            // 1. Library candidates are hidden on the tabletop: answer via the modal picker.
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView expanse = new CardView(10, session.getTracker());
+            expanse.set(TrackableProperty.Zone, ZoneType.Library);
+            final CardView island = new CardView(11, session.getTracker());
+            island.set(TrackableProperty.Zone, ZoneType.Library);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, expanse);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 11, island);
+            Mockito.when(gui.getChoices(Mockito.eq("Search your library"), Mockito.eq(1), Mockito.eq(2), Mockito.anyList()))
+                    .thenReturn(List.of(expanse, island));
+            session.surfacePrompt();
+            final JsonObject selectCard = actionObject(output);
+            assertThat(selectCard.get("card").getAsInt()).isEqualTo(10);
+            assertThat(selectCard.getAsJsonArray("otherCards").get(0).getAsInt()).isEqualTo(11);
+
+            // 2. A Battlefield candidate stays clickable on the tabletop: no modal picker.
+            output.getBuffer().setLength(0);
+            session.applyNextLine();
+            final CardView bear = new CardView(12, session.getTracker());
+            bear.set(TrackableProperty.Zone, ZoneType.Battlefield);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 12, bear);
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.never()).getChoices(
+                    Mockito.eq("Choose a creature"), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyList());
+            Mockito.verify(gui).updateButtons(human, false, true, false);
+            assertThat(output.toString()).isEmpty();
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+        }
+    }
+
+    @Test
+    public void chooseColorOptionNumberAndOrderPromptsRouteThroughChoiceDialog() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CHOOSE_COLOR","playerId":0,"message":"Choose a color","stringCandidates":["White","Blue"],"minCount":1,"maxCount":1,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CHOOSE_OPTION","playerId":0,"message":"Choose a card type","stringCandidates":["Creature","Land"],"minCount":1,"maxCount":1,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CHOOSE_NUMBER","playerId":0,"message":"Choose a number","numberCandidates":[2,3,5],"minCount":1,"maxCount":1,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":3,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"ORDER","playerId":0,"message":"Order triggers","stringCandidates":["Draw a card","Gain 2 life"],"minCount":1,"maxCount":1,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":4,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"ORDER","playerId":0,"message":"Order triggers again","stringCandidates":["Draw a card","Gain 2 life"],"minCount":1,"maxCount":1,"optional":false}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        Mockito.when(gui.getChoices(Mockito.eq("Choose a color"), Mockito.eq(1), Mockito.eq(1), Mockito.anyList()))
+                .thenReturn(List.of("Blue"));
+        Mockito.when(gui.getChoices(Mockito.eq("Choose a card type"), Mockito.eq(1), Mockito.eq(1), Mockito.anyList()))
+                .thenReturn(List.of("Land"));
+        Mockito.when(gui.getChoices(Mockito.eq("Choose a number"), Mockito.eq(1), Mockito.eq(1), Mockito.anyList()))
+                .thenReturn(List.of("5"));
+        Mockito.when(gui.getChoices(Mockito.eq("Order triggers"), Mockito.eq(1), Mockito.eq(1), Mockito.anyList()))
+                .thenReturn(List.of("Gain 2 life"));
+        Mockito.when(gui.getChoices(Mockito.eq("Order triggers again"), Mockito.eq(1), Mockito.eq(1), Mockito.anyList()))
+                .thenReturn(List.of());
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+            final PlayerView human = new PlayerView(0, session.getTracker());
+
+            // CHOOSE_COLOR: 1-based SelectAbility into stringCandidates.
+            session.applyNextLine();
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.surfacePrompt();
+            assertThat(actionObject(output).get("ability").getAsInt()).isEqualTo(2);
+
+            // CHOOSE_OPTION: same wire contract.
+            session.applyNextLine();
+            session.surfacePrompt();
+            assertThat(actionObject(output).get("ability").getAsInt()).isEqualTo(2);
+
+            // CHOOSE_NUMBER: stringified numberCandidates, 1-based index.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).getChoices(Mockito.eq("Choose a number"), Mockito.eq(1), Mockito.eq(1),
+                    Mockito.eq(List.of("2", "3", "5")));
+            assertThat(actionObject(output).get("ability").getAsInt()).isEqualTo(3);
+
+            // ORDER: picking a trigger sends the 1-based SelectAbility index.
+            session.applyNextLine();
+            session.surfacePrompt();
+            assertThat(actionObject(output).get("ability").getAsInt()).isEqualTo(2);
+
+            // ORDER with no pick keeps the collected order: Ok, never Cancel.
+            session.applyNextLine();
+            session.surfacePrompt();
+            assertThat(actionLine(output)).isEqualTo("Ok");
         }
     }
 
