@@ -534,10 +534,12 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
-    public void attackAndBlockPromptsEnableCallBackButtonAndCancelRecallsStaging() throws IOException {
+    public void attackPromptTogglesAlphaStrikeAndCallBackWhileBlockDisablesCancel() throws IOException {
         final String input = """
                 {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
-                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_BLOCKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"BLOCK","playerId":0,"message":"Declare blockers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":3,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_BLOCKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"BLOCK","playerId":0,"message":"Declare blockers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
                 """;
         final StringWriter output = new StringWriter();
         final IGuiGame gui = Mockito.mock(IGuiGame.class);
@@ -545,25 +547,83 @@ public class RustProtocolAdapterShould {
             final RustGameController controller = new RustGameController(client);
             final RustGameSession session = new RustGameSession(client, gui, controller);
 
-            // ATTACK: second button enabled as "Call Back" so staged attackers can be recalled.
+            // 1. Fresh ATTACK prompt (nothing staged): native InputAttack's second
+            //    button reads "Alpha Strike" (lblAlphaStrike), both enabled, focus OK.
             session.applyNextLine();
             final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView bear = new CardView(10, session.getTracker());
+            bear.set(TrackableProperty.Zone, ZoneType.Battlefield);
             session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, bear);
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Alpha Strike", true, true, true);
+
+            // 2. Nothing staged → Cancel alpha strikes (native InputAttack.onCancel).
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("AlphaStrike");
+
+            // 3. The re-emitted ATTACK prompt re-arms with an empty mirror; a
+            //    click stages the creature (the session toggles its staging).
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.times(2)).updateButtons(human, "OK", "Alpha Strike", true, true, true);
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+
+            // 4. The next re-emit reads "Call Back" (lblCallBack) — staging mirrored.
+            session.applyNextLine();
             session.surfacePrompt();
             Mockito.verify(gui).updateButtons(human, "OK", "Call Back", true, true, true);
 
-            // Cancel recalls the staged attackers — a plain Cancel on the wire (session clears staging).
+            // 5. Staged → Cancel recalls every staged attacker (session clears staging).
             controller.selectButtonCancel();
             assertThat(actionLine(output)).isEqualTo("Cancel");
-            assertThat(output.toString()).isEmpty();
 
-            // BLOCK: same Call Back recall semantics.
+            // 6. BLOCK: native InputBlock enables OK but disables Cancel
+            //    (lblOK/lblCancel, focus OK); staged blockers are recalled by
+            //    re-clicking them, and the session treats Cancel as a stray re-emit.
             session.applyNextLine();
             session.surfacePrompt();
-            Mockito.verify(gui, Mockito.times(2)).updateButtons(human, "OK", "Call Back", true, true, true);
-            controller.selectButtonCancel();
-            assertThat(actionLine(output)).isEqualTo("Cancel");
-            assertThat(output.toString()).isEmpty();
+            Mockito.verify(gui).updateButtons(human, true, false, true);
+        }
+    }
+
+    @Test
+    public void okDuringAttackConsumesStagingMirrorSoReEmittedPromptReadsAlphaStrike() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView bear = new CardView(10, session.getTracker());
+            bear.set(TrackableProperty.Zone, ZoneType.Battlefield);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, bear);
+            session.surfacePrompt();
+
+            // Stage a creature; the re-emitted ATTACK prompt reads "Call Back".
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Call Back", true, true, true);
+
+            // Ok confirms the staged attackers (an engine rejection re-offers the
+            // prompt); the mirror is consumed either way, so the re-emit reads
+            // "Alpha Strike" again.
+            controller.selectButtonOk();
+            assertThat(actionLine(output)).isEqualTo("Ok");
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.times(2)).updateButtons(human, "OK", "Alpha Strike", true, true, true);
         }
     }
 

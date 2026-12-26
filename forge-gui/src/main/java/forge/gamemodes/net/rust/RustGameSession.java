@@ -28,6 +28,7 @@ import forge.trackable.TrackableObject;
 import forge.trackable.Tracker;
 import forge.trackable.TrackableProperty;
 import forge.trackable.TrackableTypes;
+import forge.util.Localizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -328,10 +329,16 @@ public final class RustGameSession implements AutoCloseable {
         final JsonObject prompt = pendingPrompt;
         pendingPrompt = null;
         if (prompt == null) {
+            if (controller != null) {
+                controller.clearAttackStaging();
+            }
             clearPromptUi();
             return;
         }
         if (prompt.get("playerId").getAsInt() != HUMAN_SEAT) {
+            if (controller != null) {
+                controller.clearAttackStaging();
+            }
             clearPromptUi();
             return;
         }
@@ -340,10 +347,21 @@ public final class RustGameSession implements AutoCloseable {
             return;
         }
         final String kind = prompt.get("kind").getAsString();
+        if (controller != null) {
+            if ("ATTACK".equals(kind)) {
+                // Arm the declare-attackers staging mirror; re-emitted ATTACK
+                // prompts keep it (the session's staging persists across
+                // re-emits) so the second button tracks the staging.
+                controller.armAttackStaging();
+            } else {
+                controller.clearAttackStaging();
+            }
+        }
         final String messageText = promptMessage(prompt);
         final int minCount = promptInt(prompt, "minCount", 0);
         final int maxCount = promptInt(prompt, "maxCount", 0);
         final boolean optional = promptBool(prompt, "optional", true);
+        final Localizer localizer = Localizer.getInstance();
 
         switch (kind) {
             case "SELECT_CARD", "ATTACK", "BLOCK" -> {
@@ -371,15 +389,29 @@ public final class RustGameSession implements AutoCloseable {
                     // tabletop click, so answer through a modal card picker instead of
                     // waiting for clicks that cannot land.
                     surfaceOffTabletopCardPicker(cards, minCount, maxCount, optional, messageText);
-                } else if ("ATTACK".equals(kind) || "BLOCK".equals(kind)) {
-                    // Staged attackers/blockers can be recalled with Cancel ("Call
-                    // Back"), mirroring the native InputAttack/InputBlock Cancel.
-                    gui.updateButtons(human, "OK", "Call Back", true, true, true);
+                } else if ("ATTACK".equals(kind)) {
+                    // Native InputAttack.updatePrompt: "Call Back" (lblCallBack)
+                    // while attackers are staged, else "Alpha Strike"
+                    // (lblAlphaStrike) — both enabled with focus on OK. The
+                    // controller mirrors the session's staging through its
+                    // SelectCard toggles (the wire carries no staging state),
+                    // and Cancel alpha strikes with nothing staged or recalls
+                    // with attackers staged (InputAttack.onCancel).
+                    final String secondButton = controller != null && controller.hasStagedAttackers()
+                            ? localizer.getMessage("lblCallBack")
+                            : localizer.getMessage("lblAlphaStrike");
+                    gui.updateButtons(human, localizer.getMessage("lblOK"), secondButton, true, true, true);
+                } else if ("BLOCK".equals(kind)) {
+                    // Native InputBlock.showMessage: OK enabled, Cancel disabled,
+                    // focus OK (lblOK/lblCancel). Staged blockers are recalled by
+                    // re-clicking them; the session treats a Cancel here as a
+                    // stray re-emit, so the button stays disabled like native.
+                    gui.updateButtons(human, true, false, true);
                 } else if (optional && minCount == 0) {
                     // Optional pass-priority "you may act" prompt: the second button
                     // ends the turn (SetAutoPassUntilEndOfTurn + Ok) instead of being
-                    // a stray Cancel, mirroring native InputPassPriority's End Turn.
-                    gui.updateButtons(human, "OK", "End Turn", true, true, true);
+                    // a stray Cancel, mirroring native InputPassPriority's lblOK/lblEndTurn.
+                    gui.updateButtons(human, localizer.getMessage("lblOK"), localizer.getMessage("lblEndTurn"), true, true, true);
                     if (controller != null) {
                         controller.armEndTurnOnCancel(human);
                     }
@@ -415,7 +447,9 @@ public final class RustGameSession implements AutoCloseable {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
-                gui.updateButtons(human, "Keep", "Mulligan", true, true, true);
+                // Native InputConfirmMulligan: lblKeep / lblMulligan, both
+                // enabled with focus on OK.
+                gui.updateButtons(human, localizer.getMessage("lblKeep"), localizer.getMessage("lblMulligan"), true, true, true);
             }
             case "CONFIRM" -> {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
@@ -423,13 +457,16 @@ public final class RustGameSession implements AutoCloseable {
                 gui.showPromptMessage(human, messageText);
                 final List<String> confirmLabels = resolveStringCandidates(prompt);
                 if (confirmLabels.size() >= 2) {
-                    // Engine-driven optional trigger (May): the fixed Yes/No pool
-                    // renders on the buttons; Yes = Ok resolves, No = Cancel skips.
-                    gui.updateButtons(human, confirmLabels.get(0), confirmLabels.get(1), true, true, true);
+                    // Engine-driven optional trigger (May): native InputConfirm
+                    // renders its lblYes/lblNo option pool; the engine's fixed
+                    // English candidates map through the Localizer so other
+                    // locales render natively. Yes = Ok resolves, No = Cancel skips.
+                    gui.updateButtons(human, localizeConfirmCandidate(confirmLabels.get(0)), localizeConfirmCandidate(confirmLabels.get(1)), true, true, true);
                 } else {
                     // Pass-priority Confirm stop: no candidate pool, so the second
-                    // button ends the turn (SetAutoPassUntilEndOfTurn + Ok).
-                    gui.updateButtons(human, "OK", "End Turn", true, true, true);
+                    // button ends the turn (SetAutoPassUntilEndOfTurn + Ok),
+                    // mirroring native InputPassPriority's lblOK/lblEndTurn.
+                    gui.updateButtons(human, localizer.getMessage("lblOK"), localizer.getMessage("lblEndTurn"), true, true, true);
                     if (controller != null) {
                         controller.armEndTurnOnCancel(human);
                     }
@@ -449,6 +486,22 @@ public final class RustGameSession implements AutoCloseable {
                 gui.updateButtons(human, true, true, true);
             }
         }
+    }
+
+    /**
+     * Maps the engine's fixed English Yes/No candidate pool onto the
+     * Localizer's lblYes/lblNo (native {@code InputConfirm.defaultOptions});
+     * custom candidates render as-is.
+     */
+    private static String localizeConfirmCandidate(final String candidate) {
+        final Localizer localizer = Localizer.getInstance();
+        if ("Yes".equals(candidate)) {
+            return localizer.getMessage("lblYes");
+        }
+        if ("No".equals(candidate)) {
+            return localizer.getMessage("lblNo");
+        }
+        return candidate;
     }
 
     private void updateAllowedSelections(final java.util.Set<Integer> cards,

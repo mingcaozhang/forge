@@ -36,6 +36,8 @@ public final class RustGameController implements IGameController {
     private volatile java.util.Set<Integer> allowedPlayerIds;
     private volatile java.util.Set<Integer> allowedStackItemIds;
     private volatile PlayerView endTurnPlayer;
+    private volatile boolean attackStagingArmed;
+    private volatile java.util.Set<Integer> stagedAttackCardIds = java.util.Set.of();
 
     public RustGameController(final RustClient client) {
         this.client = client;
@@ -77,6 +79,32 @@ public final class RustGameController implements IGameController {
         this.endTurnPlayer = null;
     }
 
+    /**
+     * Arms the declare-attackers staging mirror: while armed, {@link
+     * #selectCard} toggles the clicked candidates into {@code
+     * stagedAttackCardIds} — mirroring the Rust session's {@code
+     * stage_attackers} (the wire carries no staging state) — so the ATTACK
+     * prompt's second button reads "Call Back" vs "Alpha Strike" and
+     * {@link #selectButtonCancel()} dispatches Cancel ("Call Back") with
+     * attackers staged or Alpha Strike with nothing staged, like native
+     * {@code InputAttack}. The session arms this while the ATTACK prompt shows
+     * (keeping the mirror across re-emits) and clears it with any other prompt.
+     */
+    void armAttackStaging() {
+        this.attackStagingArmed = true;
+    }
+
+    /** Disarms the staging mirror and forgets the staged attackers. */
+    void clearAttackStaging() {
+        this.attackStagingArmed = false;
+        this.stagedAttackCardIds = java.util.Set.of();
+    }
+
+    /** Whether at least one attacker is mirrored as staged for the ATTACK prompt. */
+    boolean hasStagedAttackers() {
+        return !stagedAttackCardIds.isEmpty();
+    }
+
     @Override
     public YieldController getYieldController() {
         return yieldController;
@@ -114,12 +142,27 @@ public final class RustGameController implements IGameController {
             return false;
         }
         JsonArray otherCards = new JsonArray();
+        final java.util.Set<Integer> sent = new java.util.HashSet<>();
+        sent.add(cardView.getId());
         if (otherCardViewsToSelect != null) {
             for (CardView other : otherCardViewsToSelect) {
                 if (other != null && (allowed == null || allowed.contains(other.getId()))) {
                     otherCards.add(other.getId());
+                    sent.add(other.getId());
                 }
             }
+        }
+        if (attackStagingArmed) {
+            // Mirror the session's stage_attackers toggle (a click stages, a
+            // re-click recalls) so the ATTACK prompt's second button tracks the
+            // staging across re-emits like native InputAttack.
+            final java.util.Set<Integer> next = new java.util.HashSet<>(stagedAttackCardIds);
+            for (final int id : sent) {
+                if (!next.remove(id)) {
+                    next.add(id);
+                }
+            }
+            stagedAttackCardIds = java.util.Set.copyOf(next);
         }
         sendAction(objectAction("SelectCard", fields(
                 new String[]{"card", "otherCards"},
@@ -130,6 +173,11 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void selectButtonOk() {
+        if (attackStagingArmed) {
+            // Ok confirms the staged attackers (an empty staging skips combat);
+            // the session consumes or clears the staging either way.
+            stagedAttackCardIds = java.util.Set.of();
+        }
         sendAction(unitAction("Ok"));
     }
 
@@ -140,6 +188,15 @@ public final class RustGameController implements IGameController {
             this.endTurnPlayer = null;
             sendYieldUpdate(new YieldUpdate.SetAutoPassUntilEndOfTurn(endTurnPlayer, true));
             sendAction(unitAction("Ok"));
+            return;
+        }
+        if (attackStagingArmed) {
+            // Native InputAttack.onCancel: with attackers staged, Cancel recalls
+            // them all (the session clears the staging); with nothing staged it
+            // alpha strikes instead.
+            final boolean staged = !stagedAttackCardIds.isEmpty();
+            stagedAttackCardIds = java.util.Set.of();
+            sendAction(unitAction(staged ? "Cancel" : "AlphaStrike"));
             return;
         }
         sendAction(unitAction("Cancel"));
@@ -213,6 +270,11 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void alphaStrike() {
+        if (attackStagingArmed) {
+            // The menu/dock/shortcut alpha strike stages everything and confirms
+            // at once; the staging is consumed like the Ok path.
+            stagedAttackCardIds = java.util.Set.of();
+        }
         sendAction(unitAction("AlphaStrike"));
     }
 
