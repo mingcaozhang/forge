@@ -353,10 +353,20 @@ public final class RustGameSession implements AutoCloseable {
                         resolveIntIds(prompt, "cardCandidates"),
                         resolveIntIds(prompt, "playerCandidates"),
                         java.util.Set.of());
-                final int effectiveMax = maxCount > 0 ? maxCount : Math.max(1, cards.size());
-                gui.setSelection(new Selection(cards, minCount, effectiveMax, targets, List.of(), cards));
+                final boolean offTabletop = "SELECT_CARD".equals(kind) && hasOffTabletopCandidate(cards);
+                if ("SELECT_CARD".equals(kind) && optional && minCount == 0 && !offTabletop) {
+                    // Normal pass-priority (Main1/Main2/response window): native
+                    // InputPassPriority marks no cards, so Swing must not paint
+                    // highlight borders around every playable card. Clicking
+                    // playable cards still works through the controller's
+                    // allowed-selection filter set above.
+                    gui.setSelection(Selection.NONE);
+                } else {
+                    final int effectiveMax = maxCount > 0 ? maxCount : Math.max(1, cards.size());
+                    gui.setSelection(new Selection(cards, minCount, effectiveMax, targets, List.of(), cards));
+                }
                 gui.showPromptMessage(human, messageText);
-                if ("SELECT_CARD".equals(kind) && controller != null && hasOffTabletopCandidate(cards)) {
+                if (offTabletop && controller != null) {
                     // Candidates hidden in Library/Graveyard/Exile can never receive a
                     // tabletop click, so answer through a modal card picker instead of
                     // waiting for clicks that cannot land.

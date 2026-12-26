@@ -427,6 +427,87 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
+    public void normalPassPrioritySelectCardClearsHighlightSelectionWhileClicksStillWork() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Main phase — you may act","cardCandidates":[10,11],"minCount":0,"maxCount":1,"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView bear = new CardView(10, session.getTracker());
+            bear.set(TrackableProperty.Zone, ZoneType.Battlefield);
+            final CardView bolt = new CardView(11, session.getTracker());
+            bolt.set(TrackableProperty.Zone, ZoneType.Hand);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, bear);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 11, bolt);
+            session.surfacePrompt();
+
+            // Native InputPassPriority marks no cards: Swing must not paint
+            // highlight borders around every playable card in Main1/Main2.
+            final ArgumentCaptor<Selection> selectionCaptor = ArgumentCaptor.forClass(Selection.class);
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getAllValues()).containsExactly(Selection.NONE);
+            // The pass-priority End Turn treatment is unchanged.
+            Mockito.verify(gui).updateButtons(human, "OK", "End Turn", true, true, true);
+            // Clicking playable cards works identically to native Java Forge:
+            // the controller's allowed-selection filter still accepts candidates.
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+            assertThat(controller.selectCard(new CardView(99, session.getTracker()), null, null)).isFalse();
+        }
+    }
+
+    @Test
+    public void explicitTargetAttackAndBlockPromptsKeepCardSelectionMarks() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Destroy target creature","cardCandidates":[10],"minCount":1,"maxCount":1,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_BLOCKERS","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"BLOCK","playerId":0,"message":"Declare blockers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView bear = new CardView(10, session.getTracker());
+            bear.set(TrackableProperty.Zone, ZoneType.Battlefield);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, bear);
+            final ArgumentCaptor<Selection> selectionCaptor = ArgumentCaptor.forClass(Selection.class);
+
+            // Required (non-optional) SELECT_CARD target: selection marks the cards.
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getValue()).isNotEqualTo(Selection.NONE);
+            assertThat(selectionCaptor.getValue().cards()).containsExactly(bear);
+            assertThat(selectionCaptor.getValue().min()).isEqualTo(1);
+
+            // ATTACK: selection marks the candidate attackers.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getValue()).isNotEqualTo(Selection.NONE);
+            assertThat(selectionCaptor.getValue().cards()).containsExactly(bear);
+
+            // BLOCK: selection marks the candidate blockers.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getValue()).isNotEqualTo(Selection.NONE);
+            assertThat(selectionCaptor.getValue().cards()).containsExactly(bear);
+        }
+    }
+
+    @Test
     public void confirmWithYesNoCandidatesRendersLabeledButtonsAnsweredWithOkOrCancel() throws IOException {
         final String input = """
                 {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CONFIRM","playerId":0,"message":"May you gain 2 life?","stringCandidates":["Yes","No"],"optional":true}}
