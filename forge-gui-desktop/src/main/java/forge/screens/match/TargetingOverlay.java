@@ -197,22 +197,7 @@ public class TargetingOverlay {
                 itemLocOnScreen.x += StackInstanceTextArea.CARD_WIDTH * CardPanel.TARGET_ORIGIN_FACTOR_X + StackInstanceTextArea.PADDING - locOnScreen.getX();
                 itemLocOnScreen.y += StackInstanceTextArea.CARD_HEIGHT * CardPanel.TARGET_ORIGIN_FACTOR_Y + StackInstanceTextArea.PADDING - locOnScreen.getY();
     
-                StackItemView instance = activeStackItem.getItem();
-                PlayerView activator = instance.getActivatingPlayer();
-                while (instance != null) {
-                    for (CardView c : instance.getTargetCards()) {
-                        addArc(endpoints.get(c.getId()), itemLocOnScreen, activator.isOpponentOf(c.getController()) ?
-                                ArcConnection.FoesStackTargeting : ArcConnection.FriendsStackTargeting);
-                    }
-                    for (PlayerView p : instance.getTargetPlayers()) {
-                        Point point = getPlayerTargetingArrowPoint(p, locOnScreen);
-                        if(point != null) {
-                            addArc(point, itemLocOnScreen, activator.isOpponentOf(p) ?
-                                    ArcConnection.FoesStackTargeting : ArcConnection.FriendsStackTargeting);
-                        }
-                    }
-                    instance = instance.getSubInstance();
-                }
+                addStackTargetArrows(activeStackItem.getItem(), itemLocOnScreen, locOnScreen, endpoints);
             }
         }
     }
@@ -371,22 +356,7 @@ public class TargetingOverlay {
                 itemLocOnScreen.x += StackInstanceTextArea.CARD_WIDTH * CardPanel.TARGET_ORIGIN_FACTOR_X + StackInstanceTextArea.PADDING - locOnScreen.getX();
                 itemLocOnScreen.y += StackInstanceTextArea.CARD_HEIGHT * CardPanel.TARGET_ORIGIN_FACTOR_Y + StackInstanceTextArea.PADDING - locOnScreen.getY();
     
-                StackItemView instance = activeStackItem.getItem();
-                PlayerView activator = instance.getActivatingPlayer();
-                while (instance != null) {
-                    for (CardView c : instance.getTargetCards()) {
-                        addArc(endpoints.get(c.getId()), itemLocOnScreen, activator.isOpponentOf(c.getController()) ?
-                                ArcConnection.FoesStackTargeting : ArcConnection.FriendsStackTargeting);
-                    }
-                    for (PlayerView p : instance.getTargetPlayers()) {
-                        Point point = getPlayerTargetingArrowPoint(p, locOnScreen);
-                        if (point != null) {
-                            addArc(point, itemLocOnScreen, activator.isOpponentOf(p) ?
-                                    ArcConnection.FoesStackTargeting : ArcConnection.FriendsStackTargeting);
-                        }
-                    }
-                    instance = instance.getSubInstance();
-                }
+                addStackTargetArrows(activeStackItem.getItem(), itemLocOnScreen, locOnScreen, endpoints);
             }
         }
     }
@@ -431,7 +401,42 @@ public class TargetingOverlay {
         }
     }
 
-    private void addArcsForCard(final CardView c, final Map<Integer, Point> endpoints, final CombatView combat) {
+    /**
+     * Adds stack-targeting arcs for a hovered stack item and its sub-instances.
+     * Extracted from {@code assembleArcs}/{@code assembleStackArrows} so the loop can be
+     * exercised headlessly with injected locations/endpoints. The activating player is resolved
+     * once from {@code firstInstance} and reused for every sub-instance (matching the original
+     * semantics). Null guards protect against stack items decoded without an activating player or
+     * without a panel location.
+     */
+    public void addStackTargetArrows(final StackItemView firstInstance, final Point itemLocOnScreen,
+                                     final Point locOnScreen, final Map<Integer, Point> endpoints) {
+        if (firstInstance == null) {
+            return;
+        }
+        final PlayerView activator = firstInstance.getActivatingPlayer();
+        StackItemView instance = firstInstance;
+        while (instance != null) {
+            for (final CardView c : instance.getTargetCards()) {
+                final ArcConnection connection = (activator != null && activator.isOpponentOf(c.getController())) ?
+                        ArcConnection.FoesStackTargeting : ArcConnection.FriendsStackTargeting;
+                addArc(endpoints.get(c.getId()), itemLocOnScreen, connection);
+            }
+            if (locOnScreen != null) {
+                for (final PlayerView p : instance.getTargetPlayers()) {
+                    final Point point = getPlayerTargetingArrowPoint(p, locOnScreen);
+                    if (point != null) {
+                        final ArcConnection connection = (activator != null && activator.isOpponentOf(p)) ?
+                                ArcConnection.FoesStackTargeting : ArcConnection.FriendsStackTargeting;
+                        addArc(point, itemLocOnScreen, connection);
+                    }
+                }
+            }
+            instance = instance.getSubInstance();
+        }
+    }
+
+    public void addArcsForCard(final CardView c, final Map<Integer, Point> endpoints, final CombatView combat) {
         if (!cardsVisualized.add(c)) {
             return; //don't add arcs for cards if card already visualized
         }
