@@ -14,6 +14,7 @@ import forge.game.keyword.Keyword;
 import forge.game.keyword.KeywordCollectionView;
 import forge.game.phase.PhaseType;
 import forge.game.player.PlayerView;
+import forge.game.spellability.StackItemView;
 import forge.game.zone.ZoneType;
 import forge.gamemodes.net.DeltaPacket;
 import forge.gamemodes.net.IRemote;
@@ -883,6 +884,104 @@ public class RustProtocolAdapterShould {
             final KeywordCollectionView hostKeywords =
                     (KeywordCollectionView) host.getProps().get(TrackableProperty.Keywords);
             assertThat(hostKeywords.contains(Keyword.FLYING)).isTrue();
+        }
+    }
+
+    @Test
+    public void minimalStackItemsDefaultTargetCollectionsToEmpty() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int spellKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_STACK_ITEM_VIEW, 100);
+        final int abilityKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_STACK_ITEM_VIEW, 101);
+        // Wire objects omit every target/optional field, exactly like a minimal
+        // forge-rs snapshot: TargetingOverlay must not NPE iterating them.
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"Stack":[100,101],"GameOver":false},"%d":{"Name":"You","Life":40},"%d":{"Name":"AI","Life":40},"%d":{"Name":"Grizzly Bears","Owner":1,"Controller":1,"Zone":"Stack"},"%d":{"SourceCard":10,"ActivatingPlayer":0,"Description":"Grizzly Bears","Key":"Grizzly Bears","Ability":false},"%d":{"SourceCard":10,"ActivatingPlayer":1,"Description":"Storm","Key":"Storm","Ability":true}}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, spellKey, abilityKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = new ProtocolGuiGame(noOpRemote());
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+
+            final Tracker tracker = session.getTracker();
+            final StackItemView spell = tracker.getObj(TrackableTypes.StackItemViewType, 100);
+            final StackItemView ability = tracker.getObj(TrackableTypes.StackItemViewType, 101);
+            assertThat(spell.isAbility()).isFalse();
+            assertThat(ability.isAbility()).isTrue();
+            for (final StackItemView item : List.of(spell, ability)) {
+                assertThat(item.getTargetCards().iterator().hasNext()).isFalse();
+                assertThat(item.getTargetPlayers().iterator().hasNext()).isFalse();
+                assertThat(item.getTargetStackItems().iterator().hasNext()).isFalse();
+                assertThat(item.getOptionalCostString()).isEmpty();
+                assertThat(item.isOptionalTrigger()).isFalse();
+            }
+
+            // New CardView/PlayerView objects also default their collection props
+            // to empty instead of null.
+            final CardView bear = tracker.getObj(TrackableTypes.CardViewType, 10);
+            assertThat(bear.getProps()).containsKey(TrackableProperty.AttachedCards);
+            assertThat(bear.getAllAttachedCards()).isEmpty();
+            final PlayerView ai = tracker.getObj(TrackableTypes.PlayerViewType, 1);
+            for (final TrackableProperty zone : List.of(TrackableProperty.Hand, TrackableProperty.Library,
+                    TrackableProperty.Graveyard, TrackableProperty.Battlefield, TrackableProperty.Exile,
+                    TrackableProperty.Command)) {
+                assertThat(ai.getProps()).containsKey(zone);
+            }
+            assertThat(ai.getHand()).isEmpty();
+            assertThat(ai.getBattlefield()).isEmpty();
+        }
+    }
+
+    @Test
+    public void stackItemTargetsResolveAndObjectDeltasPreserveThem() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int spellKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_STACK_ITEM_VIEW, 100);
+        final int targetKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_STACK_ITEM_VIEW, 101);
+        final int freshKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_STACK_ITEM_VIEW, 102);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"Stack":[100,101],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Grizzly Bears","Owner":1,"Controller":1,"Zone":"Stack"},"%d":{"SourceCard":10,"ActivatingPlayer":0,"Description":"Grizzly Bears","Key":"Grizzly Bears","Ability":false,"TargetCards":[10],"TargetPlayers":[1],"TargetStackItems":[101],"OptionalCosts":"Kicker","OptionalTrigger":false},"%d":{"SourceCard":10,"ActivatingPlayer":1,"Description":"Counterspell","Key":"Counterspell","Ability":false}}}
+                {"line":"delta","version":2,"sequenceNumber":1,"objectDeltas":{"%d":{"Description":"Grizzly Bears (updated)"}},"newObjects":{"%d":{"SourceCard":10,"ActivatingPlayer":0,"Description":"Lightning Bolt","Key":"Lightning Bolt","Ability":false}}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, spellKey, targetKey, spellKey, freshKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = new ProtocolGuiGame(noOpRemote());
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.applyNextLine();
+
+            final Tracker tracker = session.getTracker();
+            final StackItemView spell = tracker.getObj(TrackableTypes.StackItemViewType, 100);
+            final CardView bear = tracker.getObj(TrackableTypes.CardViewType, 10);
+            final PlayerView ai = tracker.getObj(TrackableTypes.PlayerViewType, 1);
+            final StackItemView counterspell = tracker.getObj(TrackableTypes.StackItemViewType, 101);
+            assertThat(spell.getTargetCards()).containsExactly(bear);
+            assertThat(spell.getTargetPlayers()).containsExactly(ai);
+            assertThat(spell.getTargetStackItems()).containsExactly(counterspell);
+            assertThat(spell.getOptionalCostString()).isEqualTo("Kicker");
+
+            // A delta touching only Description must not wipe the resolved
+            // targets with empty defaults; a brand-new stack item in the same
+            // delta's newObjects still gets them.
+            assertThat(spell.getText()).isEqualTo("Grizzly Bears (updated)");
+            assertThat(spell.getTargetCards()).containsExactly(bear);
+            final StackItemView fresh = tracker.getObj(TrackableTypes.StackItemViewType, 102);
+            assertThat(fresh.getTargetCards().iterator().hasNext()).isFalse();
+            assertThat(fresh.getTargetPlayers().iterator().hasNext()).isFalse();
+            assertThat(fresh.getTargetStackItems().iterator().hasNext()).isFalse();
+            assertThat(fresh.getOptionalCostString()).isEmpty();
+            assertThat(fresh.isOptionalTrigger()).isFalse();
         }
     }
 

@@ -45,6 +45,9 @@ final class RustStateDecoder {
         Map<Integer, Map<TrackableProperty, Object>> decoded = decodeObjects(snapshot.getAsJsonObject("objects"));
         long sequenceNumber = requireLong(snapshot, "sequenceNumber");
         if (tracker == null) {
+            for (Map.Entry<Integer, Map<TrackableProperty, Object>> entry : decoded.entrySet()) {
+                applyNewObjectDefaults(entry.getKey(), entry.getValue());
+            }
             return new DeltaPacket(sequenceNumber, null, decoded, 0, null);
         }
         Map<Integer, Map<TrackableProperty, Object>> objectDeltas = new HashMap<>();
@@ -62,10 +65,44 @@ final class RustStateDecoder {
                 }
                 objectDeltas.put(deltaKey, props);
             } else {
+                applyNewObjectDefaults(deltaKey, props);
                 newObjects.put(deltaKey, props);
             }
         }
         return new DeltaPacket(sequenceNumber, objectDeltas, newObjects, 0, null);
+    }
+
+    /**
+     * Fills in properties the Swing UI painters assume are non-null on newly
+     * created objects. {@code TargetingOverlay.assembleStackArrows} iterates
+     * {@code StackItemView.getTargetCards()}/{@code getTargetPlayers()} and
+     * {@code VStack} unboxes {@code isOptionalTrigger()}, so a minimal wire
+     * object missing those fields would NPE on the EDT. Defaults apply only to
+     * objects entering {@code newObjects}; deltas for already-tracked objects
+     * must never overwrite real values with empty defaults.
+     */
+    private static void applyNewObjectDefaults(final int deltaKey, final Map<TrackableProperty, Object> props) {
+        switch (DeltaPacket.getTypeFromDeltaKey(deltaKey)) {
+            case DeltaPacket.TYPE_STACK_ITEM_VIEW -> {
+                props.putIfAbsent(TrackableProperty.TargetCards, List.of());
+                props.putIfAbsent(TrackableProperty.TargetPlayers, List.of());
+                props.putIfAbsent(TrackableProperty.TargetStackItems, List.of());
+                props.putIfAbsent(TrackableProperty.OptionalCosts, "");
+                props.putIfAbsent(TrackableProperty.OptionalTrigger, false);
+            }
+            case DeltaPacket.TYPE_CARD_VIEW ->
+                props.putIfAbsent(TrackableProperty.AttachedCards, List.of());
+            case DeltaPacket.TYPE_PLAYER_VIEW -> {
+                for (final ZoneType zone : ZoneType.values()) {
+                    final TrackableProperty prop = zone.getTrackableProperty();
+                    if (prop != null) {
+                        props.putIfAbsent(prop, List.of());
+                    }
+                }
+            }
+            default -> {
+            }
+        }
     }
 
     private static boolean isAlreadyTracked(final Tracker tracker, final int deltaKey) {
@@ -90,6 +127,9 @@ final class RustStateDecoder {
         long sequenceNumber = requireLong(delta, "sequenceNumber");
         Map<Integer, Map<TrackableProperty, Object>> objectDeltas = decodeObjects(delta.getAsJsonObject("objectDeltas"));
         Map<Integer, Map<TrackableProperty, Object>> newObjects = decodeObjects(delta.getAsJsonObject("newObjects"));
+        for (Map.Entry<Integer, Map<TrackableProperty, Object>> entry : newObjects.entrySet()) {
+            applyNewObjectDefaults(entry.getKey(), entry.getValue());
+        }
         return new DeltaPacket(sequenceNumber, objectDeltas, newObjects, 0, null);
     }
 
