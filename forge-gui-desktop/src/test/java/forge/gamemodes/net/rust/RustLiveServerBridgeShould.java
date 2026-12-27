@@ -1,0 +1,1578 @@
+package forge.gamemodes.net.rust;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import forge.card.mana.ManaAtom;
+import forge.game.GameEntityView;
+import forge.game.GameLogEntry;
+import forge.game.GameView;
+import forge.game.card.CardView;
+import forge.game.combat.CombatView;
+import forge.game.keyword.Keyword;
+import forge.game.keyword.KeywordCollectionView;
+import forge.game.phase.PhaseType;
+import forge.game.player.PlayerView;
+import forge.game.spellability.StackItemView;
+import forge.game.zone.ZoneType;
+import forge.gamemodes.net.IRemote;
+import forge.gamemodes.net.ProtocolGuiGame;
+import forge.gamemodes.net.ProtocolMethod;
+import forge.gamemodes.net.event.GuiGameEvent;
+import forge.gamemodes.net.event.IdentifiableNetEvent;
+import forge.gamemodes.net.event.NetEvent;
+import forge.headless.TestUtils;
+import forge.screens.match.CMatchUI;
+import forge.screens.match.TargetingOverlay;
+import forge.screens.match.views.VField;
+import forge.trackable.TrackableCollection;
+import forge.trackable.TrackableProperty;
+import forge.trackable.TrackableTypes;
+import forge.trackable.Tracker;
+import forge.util.Localizer;
+import org.mockito.Mockito;
+import org.testng.SkipException;
+import org.testng.annotations.AfterClass;
+import org.testng.annotations.BeforeClass;
+import org.testng.annotations.Test;
+
+import java.awt.Point;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import javax.swing.JPanel;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertTrue;
+
+/**
+ * SB11 — Live {@code forge-server} ↔ Swing bridge end-to-end runtime audit.
+ *
+ * <p>Spawns the real Rust match server (the sibling {@code ../forge-rs}
+ * {@code target/debug|release/forge-server} binary bound to an ephemeral port)
+ * and drives it with the production bridge stack — a real {@link RustClient}
+ * over a live socket, the real {@link RustGameController}, {@link RustGameSession}
+ * and a real headless {@link ProtocolGuiGame} — across multiple Commander
+ * games. Everything runs single-threaded on the test thread: each wire line is
+ * read, applied to the trackable model, and surfaced through
+ * {@link RustGameSession#surfacePrompt()} exactly like the desktop pump does,
+ * so any NPE, protocol mismatch, double-pass or stale-view bug in the bridge
+ * fails here against the real server instead of in a user's match.
+ *
+ * <p>Auto-answered prompts (off-tabletop card pickers, ability/mode choosers)
+ * resolve through the {@link ScriptedRemote} that backs the GUI's
+ * {@code getChoices} RPC; manual prompts (mulligan, pass priority, confirm,
+ * attack/block, player/stack-item picks) are driven through the controller the
+ * way a player's clicks would be. Every applied line also runs the real
+ * {@link TargetingOverlay} arc assembly over the live trackable model, so
+ * overlay NPEs and stale-view bugs fail here too. The class skips cleanly when
+ * the server binary or the Forge card-data root is absent.
+ */
+public class RustLiveServerBridgeShould {
+
+    private static final String LISTENING_PREFIX = "forge-server: listening on ";
+
+    /** Zones whose cards are clickable on the tabletop (mirrors {@code RustGameSession}). */
+    private static final Set<ZoneType> TABLETOP_ZONES = Set.of(
+            ZoneType.Hand, ZoneType.Battlefield, ZoneType.Command);
+
+    /** An uncontested opponent: the AI can never pay for its commander and has no attackers. */
+    private static final String PASSIVE_AI_DECK = """
+            version=1
+            name=Passive AI [9.8]
+            [Commander]
+            count=1
+            Name:Captain N'ghathrod
+            [Main]
+            count=40
+            Name:Plains
+            """;
+
+    /** A mana-rock deck: lands plus Sol Rings to cast, tap, and float mana from. */
+    private static final String ROCK_DECK = """
+            version=1
+            name=Mana Rocks [9.8]
+            [Commander]
+            count=1
+            Name:Captain N'ghathrod
+            [Main]
+            count=16
+            Name:Mountain
+            count=16
+            Name:Sol Ring
+            """;
+
+    /** A creature-dense green deck: the human casts a creature every turn. */
+    private static final String COMBAT_DECK = """
+            version=1
+            [Commander]
+            count=1
+            Name:Grizzly Bears
+            [Main]
+            count=17
+            Name:Forest
+            count=16
+            Name:Llanowar Elves
+            count=16
+            Name:Grizzly Bears
+            """;
+
+    /** An opponent that builds a board: it attacks, so the human blocks. */
+    private static final String CREATURE_AI_DECK = """
+            version=1
+            name=Creature AI [9.8]
+            [Commander]
+            count=1
+            Name:Captain N'ghathrod
+            [Main]
+            count=12
+            Name:Forest
+            count=12
+            Name:Grizzly Bears
+            """;
+
+    /** A fetch-land deck: Terramorphic Expanses to activate plus the basic-land search target. */
+    private static final String FETCH_DECK = """
+            version=1
+            name=Fetch Lands [9.8]
+            [Commander]
+            count=1
+            Name:Captain N'ghathrod
+            [Main]
+            count=4
+            Name:Terramorphic Expanse
+            count=24
+            Name:Plains
+            count=8
+            Name:Grizzly Bears
+            """;
+
+    /**
+     * A green attachment deck: the flying Faerie host plus its Aura, on Forests
+     * only so one land colour pays for both casts (turn 1 the Faerie, turn 2 the
+     * Aura). The Aura carries a plain {@code Enchant:Creature} restriction and no
+     * target prompt of its own, so it auto-attaches to the only legal host —
+     * exactly the attachment flow the Rust runtime audit asserts.
+     */
+    private static final String ATTACH_DECK = """
+            version=1
+            name=Attachments [9.8]
+            [Commander]
+            count=1
+            Name:Captain N'ghathrod
+            [Main]
+            count=16
+            Name:Scryb Sprites
+            count=14
+            Name:Web
+            count=30
+            Name:Forest
+            """;
+
+    private static Process server;
+    private static String serverHost;
+    private static int serverPort;
+
+    @BeforeClass(alwaysRun = true, timeOut = 600_000)
+    public void bootstrap() throws Exception {
+        TestUtils.ensureFModelInitialized();
+        final File languagesDirectory = findLanguagesDirectory();
+        if (languagesDirectory != null) {
+            Localizer.getInstance().initialize("en-US", languagesDirectory.getAbsolutePath());
+        }
+        final Path forgeRoot = findForgeRoot();
+        if (forgeRoot == null) {
+            throw new SkipException("no Forge checkout with forge-gui/res/cardsfolder found from "
+                    + System.getProperty("user.dir"));
+        }
+        final Path binary = findServerBinary(forgeRoot);
+        if (binary == null) {
+            throw new SkipException("forge-rs server binary not found under "
+                    + forgeRoot.resolveSibling("forge-rs").resolve("target"));
+        }
+        server = new ProcessBuilder(binary.toString(), "--bind", "127.0.0.1:0",
+                        "--data-dir", forgeRoot.toString())
+                .start();
+        final StringBuilder serverLog = new StringBuilder();
+        final List<String> stdoutLines = new ArrayList<>();
+        final CountDownLatch listening = new CountDownLatch(1);
+        startDaemon("forge-server-stdout", server.getInputStream(), line -> {
+            synchronized (stdoutLines) {
+                stdoutLines.add(line);
+            }
+            synchronized (serverLog) {
+                serverLog.append(line).append('\n');
+            }
+            listening.countDown();
+        });
+        startDaemon("forge-server-stderr", server.getErrorStream(), line -> {
+            synchronized (serverLog) {
+                serverLog.append("[stderr] ").append(line).append('\n');
+            }
+        });
+        assertTrue(listening.await(30, TimeUnit.SECONDS),
+                "forge-server did not emit its listening line; log=" + serverLog);
+        final String first;
+        synchronized (stdoutLines) {
+            first = stdoutLines.isEmpty() ? null : stdoutLines.get(0);
+        }
+        assertNotNull(first, "forge-server exited before listening; log=" + serverLog);
+        assertTrue(first.startsWith(LISTENING_PREFIX),
+                "unexpected forge-server stdout line: " + first + "; log=" + serverLog);
+        final String address = first.substring(LISTENING_PREFIX.length()).trim();
+        final int colon = address.lastIndexOf(':');
+        assertTrue(colon > 0, "malformed listening address: " + address);
+        serverHost = address.substring(0, colon);
+        serverPort = Integer.parseInt(address.substring(colon + 1));
+        assertTrue(serverPort > 0, "invalid listening port in: " + address);
+    }
+
+    @AfterClass(alwaysRun = true)
+    public void stopServer() {
+        if (server != null) {
+            server.destroyForcibly();
+            server = null;
+        }
+    }
+
+    /**
+     * (1) Plumbing: mulligan (with the stray-click guard), keep, control-plane
+     * messages that must not consume the prompt, a turn-1 land through the
+     * CONFIRM stop, two turns ended through the armed End Turn button without a
+     * double-pass (the AI's turns auto-advance between the passes with no manual
+     * prompt), the cleanup discard that follows the second pass, a live GameLog,
+     * and Concede.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchPlumbsMulliganThroughTurnsToConcede() throws Exception {
+        try (final LiveMatch match = new LiveMatch(42L, PASSIVE_AI_DECK, PASSIVE_AI_DECK, "You", "AI")) {
+            final JsonObject mulligan = match.nextManualPrompt("mulligan");
+            assertEquals(kind(mulligan), "MULLIGAN");
+            assertTrue(message(mulligan).contains("going first"),
+                    "expected the going-first mulligan message, got: " + message(mulligan));
+
+            // Stray hand clicks while the mulligan decision is up must be filtered
+            // before they can reach the wire.
+            final PlayerView human = match.human();
+            assertNotNull(human, "the human PlayerView must decode from the snapshot");
+            final List<CardView> hand = handCards(human);
+            assertFalse(hand.isEmpty(), "the opening hand must be dealt");
+            assertFalse(match.controller.selectCard(hand.get(0), null, null),
+                    "stray clicks must be filtered during MULLIGAN");
+            assertEquals(match.tee.countUnitAction("SelectCard"), 0,
+                    "no SelectCard may reach the wire during MULLIGAN; wire=" + match.tee.recent(8));
+
+            match.ok();
+
+            // The next manual prompt is the turn-1 pass-priority stop over the hand.
+            final JsonObject priority = match.nextManualPrompt("turn-1 priority");
+            assertEquals(kind(priority), "SELECT_CARD");
+            assertTrue(optional(priority), "pass priority must be optional");
+            assertEquals(minCount(priority), 0);
+            assertTrue(message(priority).startsWith("Priority:"),
+                    "expected a priority prompt message, got: " + message(priority));
+            assertEquals(maxCount(priority), 1);
+
+            // Control-plane messages (yield seed, hand reorder) must not consume
+            // the prompt: playing a land right after still reaches CONFIRM. The
+            // seed skips every phase for both seats — the state the server treats
+            // as its unseeded default — so the audit runs on clean pass-priority
+            // stops instead of a phase-stop barrage.
+            match.seedSkipAllPhases();
+            assertTrue(match.tee.sawActionContaining("SeedFromClient"),
+                    "expected the yield seed on the wire");
+            assertTrue(hand.size() >= 2, "expected at least two cards in the opening hand");
+            match.controller.reorderHand(hand.get(1), 0);
+            assertTrue(match.tee.sawActionContaining("ReorderHand"),
+                    "expected the hand reorder on the wire");
+
+            final int landId = findHandCardId(human, "Plains");
+            assertTrue(landId > 0, "expected a Plains in the opening hand");
+            match.selectCardId(landId);
+            final JsonObject confirm = match.nextManualPrompt("after-land confirm");
+            assertEquals(kind(confirm), "CONFIRM");
+            match.ok();
+
+            // End further human turns through the armed End Turn button (Cancel →
+            // SetAutoPassUntilEndOfTurn + exactly one Ok) and answer the cleanup
+            // discard that follows the second pass at the turn-5 end step; the
+            // exactly-one-Ok delta proves no double-pass.
+            int endTurns = 0;
+            boolean sawDiscard = false;
+            int guard = 0;
+            while ((endTurns < 2 || !sawDiscard) && guard++ < 60) {
+                final JsonObject prompt = match.nextManualPrompt("turn loop");
+                final String promptKind = kind(prompt);
+                // The AI's turns auto-advance between the human's passes: a manual
+                // prompt surfacing on an AI turn would be a double-pass regression.
+                final PlayerView active = match.gameView().getPlayerTurn();
+                assertNotNull(active, "the game view must track the active player");
+                assertEquals(active.getId(), 0,
+                        "no manual prompt may surface on an AI turn (double-pass guard): " + promptKind);
+                if ("SELECT_CARD".equals(promptKind) && !optional(prompt)
+                        && message(prompt).startsWith("Discard ")) {
+                    match.selectCardId(firstCardCandidate(prompt));
+                    sawDiscard = true;
+                    continue;
+                }
+                if ("CONFIRM".equals(promptKind)) {
+                    match.ok();
+                    continue;
+                }
+                if ("SELECT_CARD".equals(promptKind) && optional(prompt) && minCount(prompt) == 0) {
+                    final int oksBefore = match.tee.countUnitAction("Ok");
+                    match.cancel();
+                    assertEquals(match.tee.countUnitAction("Ok"), oksBefore + 1,
+                            "End Turn must pass priority with exactly one Ok; wire=" + match.tee.recent(8));
+                    assertTrue(match.tee.sawActionContaining("SetAutoPassUntilEndOfTurn"),
+                            "End Turn must arm auto-pass before passing");
+                    endTurns++;
+                    continue;
+                }
+                throw new AssertionError("unexpected prompt in the turn loop: "
+                        + promptKind + " " + message(prompt) + "; wire=" + match.tee.recent(8));
+            }
+            assertEquals(endTurns, 2, "expected two End Turn passes before the guard ran out");
+            assertTrue(sawDiscard, "expected the cleanup discard before the loop ended");
+            assertTrue(match.gameView().getTurn() >= 3,
+                    "expected at least turn 3 after two ended turns, got " + match.gameView().getTurn());
+
+            // The once-only log channel must have filled the game log.
+            final List<GameLogEntry> log = match.gameView().getGameLog().getAllEntries();
+            assertFalse(log.isEmpty(), "expected live log entries in the game log");
+
+            // Concede ends the match even while a prompt is pending.
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+        }
+    }
+
+    /**
+     * (2) Mana rocks: the mulligan Cancel path (reshuffle draw, "Return 1
+     * card(s)" tuck, keep), a seed, the turn-1 land, then Sol Ring — cast with
+     * the engine auto-tapping the Mountain as part of the cost, resolve, and
+     * activate. The floated mana must land in the human PlayerView's Mana pool
+     * under the {@link ManaAtom} byte key (the wire maps colorless to 32, the
+     * same value the Rust engine writes), and the activated source must read
+     * tapped.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchCastsAndActivatesSolRingOverTcp() throws Exception {
+        try (final LiveMatch match = new LiveMatch(42L, ROCK_DECK, PASSIVE_AI_DECK, "You", "AI")) {
+            // Mulligan through the Cancel path until the hand can cast Sol Ring.
+            // (The tracker only exists once the first snapshot has been applied.)
+            JsonObject prompt = match.nextManualPrompt("mulligan");
+            assertEquals(kind(prompt), "MULLIGAN");
+            final PlayerView human = match.human();
+            assertNotNull(human, "the human PlayerView must decode from the snapshot");
+            int mulligans = 0;
+            while (findHandCardId(human, "Mountain") < 0 || findHandCardId(human, "Sol Ring") < 0) {
+                assertTrue(mulligans < 5,
+                        "the mulligan loop never found a Mountain + Sol Ring hand; wire=" + match.tee.recent(8));
+                match.cancel();
+                mulligans++;
+                final JsonObject tuck = match.nextManualPrompt("mulligan tuck");
+                assertEquals(kind(tuck), "SELECT_CARD");
+                assertTrue(message(tuck).startsWith("Return "),
+                        "expected the return-to-bottom tuck prompt, got: " + message(tuck));
+                assertEquals(maxCount(tuck), 1);
+                match.selectCardId(firstCardCandidate(tuck));
+                prompt = match.nextManualPrompt("mulligan");
+                assertEquals(kind(prompt), "MULLIGAN");
+            }
+            match.ok();
+
+            final JsonObject priority = match.nextManualPrompt("turn-1 priority");
+            assertTrue(message(priority).startsWith("Priority:"),
+                    "expected a priority prompt message, got: " + message(priority));
+            match.seedSkipAllPhases();
+
+            final int mountain = findHandCardId(human, "Mountain");
+            assertTrue(mountain > 0, "expected a Mountain in the opening hand");
+            match.selectCardId(mountain);
+            final JsonObject afterLand = match.nextManualPrompt("after-land");
+            assertTrue(message(afterLand).startsWith("Priority:"),
+                    "expected the post-land prompt to still be a priority stop, got: "
+                            + kind(afterLand) + " " + message(afterLand));
+            assertEquals(match.card(mountain).getZone(), ZoneType.Battlefield,
+                    "the played land must be on the battlefield");
+
+            final int solRing = findHandCardId(human, "Sol Ring");
+            assertTrue(solRing > 0, "expected a Sol Ring in the opening hand");
+            match.selectCardId(solRing);
+            final JsonObject castConfirm = match.nextManualPrompt("sol-ring cast confirm");
+            assertEquals(kind(castConfirm), "CONFIRM");
+            assertTrue(message(castConfirm).contains("Stack:"),
+                    "the cast window must report the stack, got: " + message(castConfirm));
+            match.ok();
+
+            final JsonObject afterResolve = match.nextManualPrompt("after sol-ring resolves");
+            assertTrue(message(afterResolve).startsWith("Priority:"),
+                    "expected the post-resolve priority stop, got: "
+                            + kind(afterResolve) + " " + message(afterResolve));
+            assertEquals(match.card(solRing).getZone(), ZoneType.Battlefield,
+                    "the resolved Sol Ring must be on the battlefield");
+            assertTrue(match.card(mountain).isTapped(),
+                    "the engine must auto-tap the Mountain as part of the Sol Ring cost");
+            assertEquals(human.getMana((byte) ManaAtom.COLORLESS), 0,
+                    "casting Sol Ring must not float its own mana");
+
+            match.selectCardId(solRing);
+            final JsonObject activateConfirm = match.nextManualPrompt("sol-ring activate confirm");
+            assertEquals(kind(activateConfirm), "CONFIRM");
+            assertTrue(message(activateConfirm).contains("Stack:"),
+                    "the activation window must report the stack, got: " + message(activateConfirm));
+            match.ok();
+
+            final JsonObject afterActivate = match.nextManualPrompt("after activation");
+            assertTrue(message(afterActivate).startsWith("Priority:"),
+                    "expected the post-activation priority stop, got: "
+                            + kind(afterActivate) + " " + message(afterActivate));
+            assertTrue(match.card(solRing).isTapped(), "the activated Sol Ring must be tapped");
+            assertEquals(human.getMana((byte) ManaAtom.COLORLESS), 2,
+                    "the resolved activation must float 2 colorless into the pool");
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+        }
+    }
+
+    /**
+     * (3) Library search: mulligan to an opening hand holding Terramorphic
+     * Expanse, play it, then activate its "{T}, Sacrifice: Search your library
+     * for a basic land, it enters tapped" ability. The search pause is an
+     * off-tabletop {@code SELECT_CARD} (library candidates) that the bridge
+     * auto-answers through the scripted card picker, so it never surfaces as a
+     * manual prompt. The fetched basic land must enter tapped, the fetch land
+     * must die, and the library must shrink by one.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchSearchesLibraryWithTerramorphicExpanse() throws Exception {
+        try (final LiveMatch match = new LiveMatch(42L, FETCH_DECK, PASSIVE_AI_DECK, "You", "AI")) {
+            // Mulligan through the Cancel path until Terramorphic Expanse is in
+            // the opening hand (the tracker only exists once the first snapshot
+            // has been applied). Each Cancel redraws a fresh hand; the tuck never
+            // takes the card being hunted, and the tuck count grows with each
+            // mulligan, so keep tucking non-fetch cards until the decision returns.
+            JsonObject prompt = match.nextManualPrompt("mulligan");
+            assertEquals(kind(prompt), "MULLIGAN");
+            final PlayerView human = match.human();
+            assertNotNull(human, "the human PlayerView must decode from the snapshot");
+            int mulligans = 0;
+            while (findHandCardId(human, "Terramorphic Expanse") < 0) {
+                assertTrue(mulligans < 15,
+                        "the mulligan loop never found Terramorphic Expanse; wire=" + match.tee.recent(8));
+                match.cancel();
+                mulligans++;
+                JsonObject tuck = match.nextManualPrompt("mulligan tuck");
+                while ("SELECT_CARD".equals(kind(tuck)) && message(tuck).startsWith("Return ")) {
+                    int tuckId = firstCardCandidate(tuck);
+                    for (final CardView candidate : match.promptCards()) {
+                        if (!"Terramorphic Expanse".equals(candidate.getName())) {
+                            tuckId = candidate.getId();
+                            break;
+                        }
+                    }
+                    match.selectCardId(tuckId);
+                    tuck = match.nextManualPrompt("mulligan tuck");
+                }
+                assertEquals(kind(tuck), "MULLIGAN");
+            }
+            match.ok();
+
+            final JsonObject priority = match.nextManualPrompt("turn-1 priority");
+            assertTrue(message(priority).startsWith("Priority:"),
+                    "expected a priority prompt message, got: " + message(priority));
+            match.seedSkipAllPhases();
+
+            // Play the fetch land from the open priority stop.
+            final int terra = findHandCardId(human, "Terramorphic Expanse");
+            assertTrue(terra > 0, "expected Terramorphic Expanse in the opening hand");
+            match.selectCardId(terra);
+            final JsonObject afterLand = match.nextManualPrompt("after-land");
+            assertTrue(message(afterLand).startsWith("Priority:"),
+                    "expected the post-land prompt to still be a priority stop, got: "
+                            + kind(afterLand) + " " + message(afterLand));
+            assertEquals(match.card(terra).getZone(), ZoneType.Battlefield,
+                    "the played fetch land must be on the battlefield");
+            assertFalse(match.card(terra).isTapped(),
+                    "the freshly played fetch land must be untapped");
+
+            final int libraryBefore = human.getLibrary().size();
+            assertTrue(libraryBefore > 0, "the library must hold searchable basic lands");
+
+            // Activate the search ability: the {T} and the sacrifice are costs, so
+            // the fetch land dies and the ability queues on the stack. Passing the
+            // response window settles it and the library-search pause auto-resolves
+            // through the scripted picker en route to the searched land entering.
+            match.selectCardId(terra);
+            match.pumpUntil(
+                    () -> {
+                        final CardView spent = match.card(terra);
+                        return spent != null && spent.getZone() == ZoneType.Graveyard
+                                && human.getLibrary().size() == libraryBefore - 1;
+                    },
+                    "fetch-land search");
+
+            // The search pause surfaced (and auto-answered) through the picker.
+            final JsonObject search = match.lastOffTabletopPrompt();
+            assertNotNull(search, "the off-tabletop library-search prompt must surface; wire="
+                    + match.tee.recent(8));
+            assertEquals(kind(search), "SELECT_CARD");
+            assertTrue(message(search).contains("Search the library"),
+                    "the search prompt must announce the library search, got: " + message(search));
+            assertEquals(minCount(search), 0, "choosing nothing must be legal");
+            assertEquals(maxCount(search), 1, "exactly one card may be searched");
+            assertTrue(hasCardCandidates(search),
+                    "the search must offer the library's searchable basic lands");
+
+            // The fetched basic land is on the battlefield, tapped; the fetch land
+            // is in the graveyard and the library shrank by one.
+            final int fetched = firstCardCandidate(search);
+            assertEquals(match.card(fetched).getZone(), ZoneType.Battlefield,
+                    "the searched basic land must be on the battlefield");
+            assertTrue(match.card(fetched).isTapped(),
+                    "the searched basic land must enter the battlefield tapped");
+            assertEquals(match.card(terra).getZone(), ZoneType.Graveyard,
+                    "the sacrificed fetch land must be in the graveyard");
+            assertEquals(human.getLibrary().size(), libraryBefore - 1,
+                    "the searched card must leave the library");
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+        }
+    }
+
+    /**
+     * (4) Combat: a creature-dense human deck against a board-building AI. The
+     * drive loop casts a creature every main, alpha strikes at the ATTACK
+     * prompt, and stages-and-confirms (or passes) at the BLOCK prompt the AI's
+     * attacks open. Phase skips suppress phase-stop confirms but not combat
+     * decision prompts, so the skip-all seed still sees ATTACK/BLOCK, and the
+     * decoded CombatView must carry attackers through the live overlay path.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchDrivesAttackAndBlockCombatOverTcp() throws Exception {
+        try (final LiveMatch match = new LiveMatch(42L, COMBAT_DECK, CREATURE_AI_DECK, "You", "AI")) {
+            final JsonObject mulligan = match.nextManualPrompt("mulligan");
+            assertEquals(kind(mulligan), "MULLIGAN");
+            match.ok();
+
+            final JsonObject priority = match.nextManualPrompt("turn-1 priority");
+            assertTrue(message(priority).startsWith("Priority:"),
+                    "expected a priority prompt message, got: " + message(priority));
+            match.seedSkipAllPhases();
+
+            // The seed is control-plane and must not consume the still-pending
+            // turn-1 priority stop: answer it now — cast a creature, else play a
+            // land, else pass — exactly like the Sol Ring scenario does, or the
+            // server keeps waiting on this yield and the drive loop below
+            // deadlocks on its first read.
+            playFromOpenPriority(match);
+
+            final PlayerView human = match.human();
+            assertNotNull(human, "the human PlayerView must decode from the snapshot");
+            boolean sawAttack = false;
+            boolean sawBlock = false;
+            int guard = 0;
+            while ((!sawAttack || !sawBlock) && guard++ < 400) {
+                final JsonObject prompt = match.nextManualPrompt("combat drive");
+                final String promptKind = kind(prompt);
+                if ("ATTACK".equals(promptKind)) {
+                    sawAttack = true;
+                    if (hasCardCandidates(prompt)) {
+                        match.alphaStrike();
+                    } else {
+                        match.ok();
+                    }
+                    continue;
+                }
+                if ("BLOCK".equals(promptKind)) {
+                    sawBlock = true;
+                    if (hasCardCandidates(prompt)) {
+                        match.selectCardId(firstCardCandidate(prompt));
+                    }
+                    match.ok();
+                    continue;
+                }
+                if ("SELECT_CARD".equals(promptKind) && optional(prompt) && minCount(prompt) == 0) {
+                    // A main-priority stop: cast a creature, else drop a land,
+                    // else pass priority (the Rust combat audit passes too).
+                    playFromOpenPriority(match);
+                    continue;
+                }
+                if ("SELECT_CARD".equals(promptKind)) {
+                    // A mandatory selection (e.g. the cleanup discard).
+                    if (hasCardCandidates(prompt)) {
+                        match.selectCardId(firstCardCandidate(prompt));
+                    } else {
+                        match.ok();
+                    }
+                    continue;
+                }
+                if ("CONFIRM".equals(promptKind)) {
+                    match.ok();
+                    continue;
+                }
+                throw new AssertionError("unexpected prompt in the combat drive: "
+                        + promptKind + " " + message(prompt) + "; wire=" + match.tee.recent(8));
+            }
+            assertTrue(sawAttack, "expected an ATTACK prompt before the guard ran out");
+            assertTrue(sawBlock, "expected a BLOCK prompt before the guard ran out");
+            assertTrue(match.sawCombatAttackers,
+                    "the decoded CombatView must carry the declared attackers");
+            assertTrue(match.gameView().getTurn() >= 3,
+                    "expected the game to reach at least turn 3, got " + match.gameView().getTurn());
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+        }
+    }
+
+    /**
+     * (5) Attachments: mulligan to a hand holding the Faerie and its Aura, then
+     * drive the match — play a Forest and cast the Faerie on turn 1, play another
+     * Forest and cast the Aura on turn 2 — until the Aura resolves and
+     * auto-attaches to the only legal host. The live decode must then show the
+     * Aura's {@code EntityAttachedTo} reference pointing at the Faerie, the
+     * Faerie's reverse {@code AttachedCards} collection naming the Aura, and the
+     * Faerie's active {@code Keywords} carrying its printed Flying — the same
+     * three attachment properties the Rust runtime audit asserts over this wire,
+     * read back through the production tracker instead of a raw snapshot.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchAttachesAuraToCreatureOverTcp() throws Exception {
+        try (final LiveMatch match = new LiveMatch(42L, ATTACH_DECK, PASSIVE_AI_DECK, "You", "AI")) {
+            // Mulligan through the Cancel path until the hand holds both the host
+            // and the Aura. Each Cancel reshuffles and redraws, then tucks a
+            // growing number of cards to the bottom; the tuck re-offers the whole
+            // hand for every pick, so the driver tracks its own picks and never
+            // tucks a card the drive still needs.
+            JsonObject prompt = match.nextManualPrompt("mulligan");
+            assertEquals(kind(prompt), "MULLIGAN");
+            final PlayerView human = match.human();
+            assertNotNull(human, "the human PlayerView must decode from the snapshot");
+            int mulligans = 0;
+            while (findHandCardId(human, "Scryb Sprites") < 0 || findHandCardId(human, "Web") < 0) {
+                assertTrue(mulligans < 6,
+                        "the mulligan loop never found Scryb Sprites + Web; wire=" + match.tee.recent(8));
+                match.cancel();
+                mulligans++;
+                final Set<Integer> tucked = new HashSet<>();
+                JsonObject tuck = match.nextManualPrompt("mulligan tuck");
+                while ("SELECT_CARD".equals(kind(tuck)) && message(tuck).startsWith("Return ")) {
+                    final int tuckId = untuckedCardId(match, tucked);
+                    tucked.add(tuckId);
+                    match.selectCardId(tuckId);
+                    tuck = match.nextManualPrompt("mulligan tuck");
+                }
+                assertEquals(kind(tuck), "MULLIGAN",
+                        "the tuck sequence must return to the keep decision");
+            }
+            match.ok();
+
+            final int faerieId = findHandCardId(human, "Scryb Sprites");
+            final int auraId = findHandCardId(human, "Web");
+            assertTrue(faerieId > 0, "expected Scryb Sprites in the kept hand");
+            assertTrue(auraId > 0, "expected Web in the kept hand");
+
+            final JsonObject priority = match.nextManualPrompt("turn-1 priority");
+            assertTrue(message(priority).startsWith("Priority:"),
+                    "expected a priority prompt message, got: " + message(priority));
+            match.seedSkipAllPhases();
+
+            // The seed is control-plane and must not consume the still-pending
+            // turn-1 priority stop: answer it now, or the drive loop below
+            // deadlocks on its first read.
+            playAttachStop(match, faerieId, auraId);
+
+            assertTrue(driveUntilAttached(match, faerieId, auraId),
+                    "the Aura never attached to the Faerie before the guard ran out; wire="
+                            + match.tee.recent(8));
+
+            // The Aura is on the battlefield and its reverse reference names the
+            // Faerie as the host it is attached to.
+            final CardView aura = match.card(auraId);
+            final CardView faerie = match.card(faerieId);
+            assertEquals(aura.getZone(), ZoneType.Battlefield,
+                    "the resolved Aura must be on the battlefield");
+            assertEquals(faerie.getZone(), ZoneType.Battlefield,
+                    "the resolved Faerie must be on the battlefield");
+            final GameEntityView host = aura.getEntityAttachedTo();
+            assertNotNull(host, "the Aura's EntityAttachedTo reference must decode");
+            assertEquals(host.getId(), faerieId,
+                    "the Aura must be attached to the Faerie");
+            assertTrue(aura.getAttachedTo() == faerie,
+                    "the Aura's CardView host must resolve through the tracker");
+
+            // The Faerie names the Aura back through its AttachedCards collection.
+            assertTrue(faerie.getAttachedCards().stream().anyMatch(c -> c.getId() == auraId),
+                    "the Faerie's AttachedCards must name the Aura, got "
+                            + faerie.getAttachedCards());
+
+            // The Faerie's active keywords carry its printed Flying through the
+            // KeywordCollectionView property the bridge decodes.
+            final Object keywords = faerie.getProps().get(TrackableProperty.Keywords);
+            assertNotNull(keywords, "the Faerie's Keywords property must decode");
+            assertTrue(keywords instanceof KeywordCollectionView,
+                    "Keywords must decode as a KeywordCollectionView, got "
+                            + keywords.getClass().getName());
+            assertTrue(((KeywordCollectionView) keywords).contains(Keyword.FLYING),
+                    "the Faerie's decoded keywords must carry Flying, got " + keywords);
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // harness
+    // ---------------------------------------------------------------------
+
+    /**
+     * One live match against the spawned server: a real socket through a line
+     * tee, the production controller/session stack, and a real headless GUI.
+     * All pumping is single-threaded on the calling (test) thread.
+     */
+    private static final class LiveMatch implements AutoCloseable {
+        private final Socket socket;
+        private final TeeWriter tee;
+        private final RustClient client;
+        private final RustGameController controller;
+        private final ProtocolGuiGame gui;
+        private final ScriptedRemote remote;
+        private final RustGameSession session;
+        private final TargetingOverlay overlay;
+        private final String humanName;
+        private boolean viewOpened;
+        private List<CardView> promptCards = List.of();
+        private JsonObject lastOffTabletopPrompt;
+        private boolean sawCombatAttackers;
+        private boolean sawCombatBlockers;
+
+        LiveMatch(final long seed, final String humanDeck, final String aiDeck,
+                  final String humanName, final String aiName) throws Exception {
+            this.humanName = humanName;
+            overlay = new TargetingOverlay(stubbedMatchUi());
+            socket = new Socket();
+            socket.connect(new InetSocketAddress(serverHost, serverPort), 10_000);
+            socket.setSoTimeout(30_000);
+            remote = new ScriptedRemote();
+            gui = new ProtocolGuiGame(remote);
+            tee = new TeeWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
+            client = new RustClient(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8), tee);
+            controller = new RustGameController(client);
+            session = new RustGameSession(client, gui, controller);
+            session.startMatch(seed, humanDeck, aiDeck, humanName, aiName);
+        }
+
+        /** Reads one line and applies it exactly like the desktop pump, single-threaded. */
+        RustJsonLines.RustLine step(final String context) {
+            final RustJsonLines.RustLine line;
+            try {
+                line = session.readLine();
+            } catch (final RustProtocolException e) {
+                throw new AssertionError(context + ": failed to read a line (" + e.getMessage()
+                        + ", cause=" + (e.getCause() == null ? "-" : e.getCause().getClass().getSimpleName())
+                        + "); wire=" + tee.recent(8), e);
+            }
+            try {
+                session.applyLine(line);
+            } catch (final RuntimeException e) {
+                throw new AssertionError(context + ": failed to apply the " + line.type()
+                        + " line; wire=" + tee.recent(8), e);
+            }
+            if (session.getGameView() != null) {
+                openViewIfNeeded();
+                session.syncMatchChrome();
+                if ("snapshot".equals(line.type())) {
+                    promptCards = promptCardCandidates(line);
+                    session.surfacePrompt();
+                    recordOffTabletopPrompt(line);
+                } else {
+                    promptCards = List.of();
+                }
+                exerciseOverlay();
+            }
+            return line;
+        }
+
+        /** Steps until a snapshot blocks on a manual prompt; auto-answered prompts resolve en route. */
+        JsonObject nextManualPrompt(final String context) {
+            for (int i = 0; i < 400; i++) {
+                final RustJsonLines.RustLine line = step(context);
+                if (!"snapshot".equals(line.type())) {
+                    if ("outcome".equals(line.type())) {
+                        throw new AssertionError(context + ": the match ended before a manual prompt: "
+                                + session.getOutcome());
+                    }
+                    if ("error".equals(line.type())) {
+                        throw new AssertionError(context + ": server error: " + session.getError()
+                                + "; wire=" + tee.recent(8));
+                    }
+                    continue;
+                }
+                final JsonElement promptEl = line.payload().get("prompt");
+                if (promptEl == null || promptEl.isJsonNull()) {
+                    continue;
+                }
+                final JsonObject prompt = promptEl.getAsJsonObject();
+                final JsonElement playerId = prompt.get("playerId");
+                if (playerId == null || playerId.isJsonNull() || playerId.getAsInt() != 0) {
+                    continue;
+                }
+                if (isManualPrompt(prompt)) {
+                    return prompt;
+                }
+            }
+            throw new AssertionError(context + ": no manual prompt within 400 lines; wire=" + tee.recent(8));
+        }
+
+        /**
+         * Steps until {@code condition} holds, answering manual player-0 prompts
+         * with Ok en route (a settling response window) while off-tabletop
+         * SELECT_CARD prompts auto-resolve through the scripted picker inside
+         * {@link #step}. Any outcome, server error, or an unmet condition within
+         * 400 lines fails the drive.
+         */
+        void pumpUntil(final java.util.function.BooleanSupplier condition, final String context) {
+            for (int i = 0; i < 400; i++) {
+                if (condition.getAsBoolean()) {
+                    return;
+                }
+                final RustJsonLines.RustLine line = step(context);
+                if ("outcome".equals(line.type())) {
+                    throw new AssertionError(context + ": the match ended before the condition held: "
+                            + session.getOutcome() + "; wire=" + tee.recent(8));
+                }
+                if ("error".equals(line.type())) {
+                    throw new AssertionError(context + ": server error: " + session.getError()
+                            + "; wire=" + tee.recent(8));
+                }
+                // Re-check after applying the line: a resolving ability's snapshot can
+                // carry the very delta that satisfies the condition (the fetched land
+                // entering, shrinking the library). Returning here — before answering the
+                // snapshot's prompt — keeps the post-resolution priority stop unanswered so
+                // an empty-stack Ok cannot pass priority and end the turn.
+                if (condition.getAsBoolean()) {
+                    return;
+                }
+                if (!"snapshot".equals(line.type())) {
+                    continue;
+                }
+                final JsonElement promptEl = line.payload().get("prompt");
+                if (promptEl == null || promptEl.isJsonNull()) {
+                    continue;
+                }
+                final JsonObject prompt = promptEl.getAsJsonObject();
+                final JsonElement playerId = prompt.get("playerId");
+                if (playerId == null || playerId.isJsonNull() || playerId.getAsInt() != 0) {
+                    continue;
+                }
+                if (isManualPrompt(prompt)) {
+                    ok();
+                }
+            }
+            throw new AssertionError(context + ": the condition never held within 400 lines; wire="
+                    + tee.recent(8));
+        }
+
+        /** Sends Concede and steps until the outcome line. */
+        String concedeToOutcome(final String context) {
+            controller.concede();
+            for (int i = 0; i < 100; i++) {
+                final RustJsonLines.RustLine line = step(context);
+                if ("outcome".equals(line.type())) {
+                    return session.getOutcome();
+                }
+                if ("error".equals(line.type())) {
+                    throw new AssertionError(context + ": server error during concede: " + session.getError()
+                            + "; wire=" + tee.recent(8));
+                }
+            }
+            throw new AssertionError(context + ": no outcome within 100 lines after concede; wire="
+                    + tee.recent(8));
+        }
+
+        void ok() {
+            controller.selectButtonOk();
+        }
+
+        void cancel() {
+            controller.selectButtonCancel();
+        }
+
+        /** Alpha strikes with every ready creature (the ATTACK prompt's second button). */
+        void alphaStrike() {
+            controller.alphaStrike();
+        }
+
+        /** The live tracker CardViews of the most recent applied prompt's candidates. */
+        List<CardView> promptCards() {
+            return promptCards;
+        }
+
+        void selectCardId(final int cardId) {
+            final CardView card = session.getTracker().getObj(TrackableTypes.CardViewType, cardId);
+            assertNotNull(card, "card " + cardId + " is missing from the tracker");
+            assertTrue(controller.selectCard(card, null, null),
+                    "selectCard(" + cardId + ") was filtered by the allowed-selections guard");
+        }
+
+        PlayerView human() {
+            return session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
+        }
+
+        /** The live tracker CardView for a wire id, or null when it has not decoded. */
+        CardView card(final int id) {
+            return session.getTracker().getObj(TrackableTypes.CardViewType, id);
+        }
+
+        /**
+         * Seeds skip-all-phases for both seats through the production controller
+         * path — the state the Rust server treats as its unseeded default, so
+         * turns run on clean pass-priority stops instead of phase-stop prompts.
+         */
+        void seedSkipAllPhases() {
+            final PlayerView ai = session.getTracker().getObj(TrackableTypes.PlayerViewType, 1);
+            assertNotNull(ai, "the AI PlayerView must decode from the snapshot");
+            final Map<PlayerView, EnumSet<PhaseType>> skips = new HashMap<>();
+            skips.put(human(), EnumSet.allOf(PhaseType.class));
+            skips.put(ai, EnumSet.allOf(PhaseType.class));
+            controller.seedYieldStateOnHost(skips);
+        }
+
+        /** The prompt's card candidates as live tracker CardViews. */
+        private List<CardView> promptCardCandidates(final RustJsonLines.RustLine line) {
+            final List<CardView> cards = new ArrayList<>();
+            final JsonElement promptEl = line.payload().get("prompt");
+            if (promptEl == null || promptEl.isJsonNull()) {
+                return cards;
+            }
+            final JsonElement ids = promptEl.getAsJsonObject().get("cardCandidates");
+            if (ids == null || !ids.isJsonArray()) {
+                return cards;
+            }
+            for (final JsonElement id : ids.getAsJsonArray()) {
+                if (id.isJsonNull()) {
+                    continue;
+                }
+                final CardView card = session.getTracker().getObj(TrackableTypes.CardViewType, id.getAsInt());
+                if (card != null) {
+                    cards.add(card);
+                }
+            }
+            return cards;
+        }
+
+        /**
+         * Runs the real {@link TargetingOverlay} arc assembly over the live
+         * trackable model after every applied line: stack-target arrows for each
+         * live stack item and combat/attachment arcs for the current prompt's
+         * cards. Any overlay NPE or stale-view bug fails here against real data.
+         */
+        private void exerciseOverlay() {
+            final GameView gameView = session.getGameView();
+            if (gameView == null) {
+                return;
+            }
+            final Map<Integer, Point> endpoints = new HashMap<>();
+            for (final StackItemView item : gameView.getStack()) {
+                for (final CardView target : item.getTargetCards()) {
+                    endpoints.put(target.getId(), pointFor(target.getId()));
+                }
+                overlay.addStackTargetArrows(item, new Point(500, 500), null, endpoints);
+            }
+            final CombatView combat = gameView.getCombat();
+            if (combat != null) {
+                if (combat.getAttackers().iterator().hasNext()) {
+                    sawCombatAttackers = true;
+                }
+                for (final GameEntityView defender : combat.getDefenders()) {
+                    if (defender instanceof CardView) {
+                        sawCombatBlockers = true;
+                    }
+                }
+                for (final CardView attacker : combat.getAttackers()) {
+                    endpoints.put(attacker.getId(), pointFor(attacker.getId()));
+                    final GameEntityView defender = combat.getDefender(attacker);
+                    if (defender != null) {
+                        endpoints.put(defender.getId(), pointFor(defender.getId()));
+                    }
+                }
+            }
+            for (final CardView candidate : promptCards) {
+                endpoints.put(candidate.getId(), pointFor(candidate.getId()));
+                overlay.addArcsForCard(candidate, endpoints, combat);
+            }
+        }
+
+        private static Point pointFor(final int id) {
+            return new Point(60 + (id * 61) % 720, 40 + (id * 37) % 520);
+        }
+
+        /**
+         * A {@link CMatchUI} stub whose field views report a non-showing player
+         * panel, so {@code TargetingOverlay}'s player-defender arc branch is
+         * exercised without a real screen.
+         */
+        private static CMatchUI stubbedMatchUi() {
+            final CMatchUI matchUI = Mockito.mock(CMatchUI.class);
+            final VField field = Mockito.mock(VField.class);
+            Mockito.when(matchUI.getFieldViewFor(Mockito.any(PlayerView.class))).thenReturn(field);
+            Mockito.when(field.getPlayerImageArea()).thenReturn(Mockito.mock(JPanel.class));
+            return matchUI;
+        }
+
+        GameView gameView() {
+            return session.getGameView();
+        }
+
+        private boolean isManualPrompt(final JsonObject prompt) {
+            final String promptKind = kind(prompt);
+            return switch (promptKind) {
+                case "SELECT_ABILITY", "CHOOSE_MODE", "CHOOSE_COLOR", "CHOOSE_OPTION",
+                        "CHOOSE_NUMBER", "ORDER" -> false;
+                case "SELECT_CARD" -> !isOffTabletopSelectCard(prompt);
+                default -> true;
+            };
+        }
+
+        private boolean isOffTabletopSelectCard(final JsonObject prompt) {
+            final JsonElement ids = prompt.get("cardCandidates");
+            if (ids == null || !ids.isJsonArray()) {
+                return false;
+            }
+            for (final JsonElement id : ids.getAsJsonArray()) {
+                if (id.isJsonNull()) {
+                    continue;
+                }
+                final CardView card = session.getTracker().getObj(TrackableTypes.CardViewType, id.getAsInt());
+                if (card == null) {
+                    continue;
+                }
+                final ZoneType zone = card.getZone();
+                if (zone == null || !TABLETOP_ZONES.contains(zone)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Records the most recent off-tabletop SELECT_CARD pause (a library-search pick). */
+        private void recordOffTabletopPrompt(final RustJsonLines.RustLine line) {
+            final JsonElement promptEl = line.payload().get("prompt");
+            if (promptEl == null || promptEl.isJsonNull()) {
+                return;
+            }
+            final JsonObject prompt = promptEl.getAsJsonObject();
+            if ("SELECT_CARD".equals(kind(prompt)) && isOffTabletopSelectCard(prompt)) {
+                lastOffTabletopPrompt = prompt;
+            }
+        }
+
+        /** The most recent off-tabletop SELECT_CARD pause the bridge auto-answered. */
+        JsonObject lastOffTabletopPrompt() {
+            return lastOffTabletopPrompt;
+        }
+
+        /** Mirrors the desktop launcher: registers both seats and opens the view once. */
+        private void openViewIfNeeded() {
+            if (viewOpened) {
+                return;
+            }
+            viewOpened = true;
+            final GameView gameView = session.getGameView();
+            final Tracker tracker = session.getTracker();
+            final PlayerView human = ensurePlayer(tracker, 0, humanName, false);
+            final PlayerView ai = ensurePlayer(tracker, 1, "AI", true);
+            gameView.set(TrackableProperty.Players, new TrackableCollection<>(List.of(human, ai)));
+            gui.setOriginalGameController(human, controller);
+            gui.openView(new TrackableCollection<>(human));
+            session.notifyViewOpened();
+            controller.setOnActionSent(session::clearPromptUi);
+        }
+
+        private static PlayerView ensurePlayer(final Tracker tracker, final int id,
+                                               final String name, final boolean isAI) {
+            PlayerView view = tracker.getObj(TrackableTypes.PlayerViewType, id);
+            if (view == null) {
+                view = new PlayerView(id, tracker);
+                tracker.putObj(TrackableTypes.PlayerViewType, id, view);
+                view.set(TrackableProperty.Life, 40);
+                view.set(TrackableProperty.Hand, new TrackableCollection<CardView>());
+            }
+            view.set(TrackableProperty.Name, name);
+            view.set(TrackableProperty.LobbyPlayerName, name);
+            view.set(TrackableProperty.IsAI, isAI);
+            return view;
+        }
+
+        @Override
+        public void close() {
+            try {
+                client.close();
+            } catch (final IOException ignored) {
+                // best-effort teardown
+            }
+            try {
+                socket.close();
+            } catch (final IOException ignored) {
+                // best-effort teardown
+            }
+        }
+    }
+
+    /**
+     * Answers the GUI's modal {@code getChoices} RPCs (off-tabletop card
+     * pickers, ability/mode choosers) headlessly with the choice at
+     * {@link #scriptedIndex}, clamped to the offered pool. Every other RPC
+     * returns null, which the session treats as "no choice made".
+     */
+    private static final class ScriptedRemote implements IRemote {
+        volatile int scriptedIndex = 0;
+
+        @Override
+        public void send(final NetEvent event) {
+        }
+
+        @Override
+        public Object sendAndWait(final IdentifiableNetEvent event) {
+            if (event instanceof GuiGameEvent gameEvent
+                    && gameEvent.getMethod() == ProtocolMethod.getChoices) {
+                final Object[] objects = gameEvent.getObjects();
+                if (objects.length > 3 && objects[3] instanceof List<?> choices && !choices.isEmpty()) {
+                    final int index = Math.min(Math.max(scriptedIndex, 0), choices.size() - 1);
+                    return List.of(choices.get(index));
+                }
+            }
+            return null;
+        }
+    }
+
+    /** Writer that records every completed line sent over the socket for wire assertions. */
+    private static final class TeeWriter extends Writer {
+        private final Writer delegate;
+        private final StringBuilder pending = new StringBuilder();
+        private final List<String> lines = new ArrayList<>();
+
+        TeeWriter(final Writer delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void write(final int c) throws IOException {
+            delegate.write(c);
+            record((char) c);
+        }
+
+        @Override
+        public void write(final char[] cbuf, final int off, final int len) throws IOException {
+            delegate.write(cbuf, off, len);
+            for (int i = off; i < off + len; i++) {
+                record(cbuf[i]);
+            }
+        }
+
+        @Override
+        public void write(final String s) throws IOException {
+            delegate.write(s);
+            for (int i = 0; i < s.length(); i++) {
+                record(s.charAt(i));
+            }
+        }
+
+        @Override
+        public void write(final String s, final int off, final int len) throws IOException {
+            delegate.write(s, off, len);
+            for (int i = off; i < off + len; i++) {
+                record(s.charAt(i));
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            delegate.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
+
+        private void record(final char c) {
+            pending.append(c);
+            if (c == '\n') {
+                String line = pending.toString();
+                if (line.endsWith("\r")) {
+                    line = line.substring(0, line.length() - 1);
+                }
+                lines.add(line);
+                pending.setLength(0);
+            }
+        }
+
+        /** Counts unit actions (bare-string actions like {@code Ok}) sent on the wire. */
+        int countUnitAction(final String name) {
+            int count = 0;
+            for (final JsonElement action : sentActions()) {
+                if (action.isJsonPrimitive() && name.equals(action.getAsString())) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        /** Whether any sent action line's JSON contains the given needle (e.g. a variant name). */
+        boolean sawActionContaining(final String needle) {
+            for (final String line : lines) {
+                final JsonObject action = actionLine(line);
+                if (action != null && action.get("action").toString().contains(needle)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** The last {@code n} wire lines, newest last, for failure diagnostics. */
+        String recent(final int n) {
+            final int from = Math.max(0, lines.size() - n);
+            return String.join(" | ", lines.subList(from, lines.size()));
+        }
+
+        private List<JsonElement> sentActions() {
+            final List<JsonElement> actions = new ArrayList<>();
+            for (final String line : lines) {
+                final JsonObject action = actionLine(line);
+                if (action != null) {
+                    actions.add(action.get("action"));
+                }
+            }
+            return actions;
+        }
+
+        private static JsonObject actionLine(final String line) {
+            if (!line.startsWith("{")) {
+                return null;
+            }
+            try {
+                final JsonObject object = JsonParser.parseString(line).getAsJsonObject();
+                if (object.has("line") && "action".equals(object.get("line").getAsString())
+                        && object.has("action")) {
+                    return object;
+                }
+            } catch (final RuntimeException ignored) {
+                // not a JSON line we care about
+            }
+            return null;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // prompt accessors & fixtures
+    // ---------------------------------------------------------------------
+
+    private static String kind(final JsonObject prompt) {
+        return prompt.get("kind").getAsString();
+    }
+
+    private static String message(final JsonObject prompt) {
+        final JsonElement message = prompt.get("message");
+        return message == null || message.isJsonNull() ? "" : message.getAsString();
+    }
+
+    private static boolean optional(final JsonObject prompt) {
+        final JsonElement optional = prompt.get("optional");
+        return optional == null || optional.isJsonNull() || optional.getAsBoolean();
+    }
+
+    private static int minCount(final JsonObject prompt) {
+        final JsonElement min = prompt.get("minCount");
+        return min == null || min.isJsonNull() ? 0 : min.getAsInt();
+    }
+
+    private static int maxCount(final JsonObject prompt) {
+        final JsonElement max = prompt.get("maxCount");
+        return max == null || max.isJsonNull() ? 0 : max.getAsInt();
+    }
+
+    private static boolean hasCardCandidates(final JsonObject prompt) {
+        final JsonElement ids = prompt.get("cardCandidates");
+        return ids != null && ids.isJsonArray() && !ids.getAsJsonArray().isEmpty();
+    }
+
+    private static int firstCardCandidate(final JsonObject prompt) {
+        final JsonElement ids = prompt.get("cardCandidates");
+        assertNotNull(ids, "prompt has no card candidates: " + prompt);
+        assertTrue(ids.isJsonArray(), "cardCandidates must be an array: " + prompt);
+        for (final JsonElement id : ids.getAsJsonArray()) {
+            if (!id.isJsonNull()) {
+                return id.getAsInt();
+            }
+        }
+        throw new AssertionError("prompt has no card candidates: " + prompt);
+    }
+
+    /**
+     * Answers an open optional priority stop from its live candidates: casts a
+     * creature when one is payable, else plays a land, else passes priority.
+     * Shared by the combat scenario's first stop and its drive loop.
+     */
+    private static void playFromOpenPriority(final LiveMatch match) {
+        CardView creature = null;
+        CardView land = null;
+        for (final CardView card : match.promptCards()) {
+            if (card.getZone() != ZoneType.Hand) {
+                continue;
+            }
+            if (creature == null
+                    && ("Llanowar Elves".equals(card.getName())
+                            || "Grizzly Bears".equals(card.getName()))) {
+                creature = card;
+            }
+            if (land == null && "Forest".equals(card.getName())) {
+                land = card;
+            }
+        }
+        if (creature != null) {
+            match.selectCardId(creature.getId());
+        } else if (land != null) {
+            match.selectCardId(land.getId());
+        } else {
+            match.ok();
+        }
+    }
+
+    /**
+     * Picks a mulligan tuck card that is not one of the two cards the drive needs,
+     * so a mulligan never tucks the hand it is hunting for. The server re-offers
+     * the whole hand for every pick and rejects an id it has already tucked, so
+     * the driver tracks its own picks.
+     */
+    private static int untuckedCardId(final LiveMatch match, final Set<Integer> tucked) {
+        int fallback = -1;
+        for (final CardView card : match.promptCards()) {
+            if (card.getZone() != ZoneType.Hand || tucked.contains(card.getId())) {
+                continue;
+            }
+            if ("Scryb Sprites".equals(card.getName()) || "Web".equals(card.getName())) {
+                if (fallback < 0) {
+                    fallback = card.getId();
+                }
+                continue;
+            }
+            return card.getId();
+        }
+        assertTrue(fallback > 0,
+                "the tuck prompt offered no untucked card; wire=" + match.tee.recent(8));
+        return fallback;
+    }
+
+    /**
+     * Answers an open optional priority stop from its live candidates: cast the
+     * Aura once the Faerie is on the battlefield and the Aura is offered, else cast
+     * the Faerie when it is offered, else drop a Forest, else pass priority. The
+     * server only offers a card the human can actually pay for and that has a
+     * legal target, so an offered candidate needs no mana or colour accounting.
+     */
+    private static void playAttachStop(final LiveMatch match, final int faerieId, final int auraId) {
+        CardView faerie = null;
+        CardView aura = null;
+        CardView forest = null;
+        for (final CardView card : match.promptCards()) {
+            if (card.getZone() != ZoneType.Hand) {
+                continue;
+            }
+            if (faerie == null && card.getId() == faerieId) {
+                faerie = card;
+            }
+            if (aura == null && card.getId() == auraId) {
+                aura = card;
+            }
+            if (forest == null && "Forest".equals(card.getName())) {
+                forest = card;
+            }
+        }
+        final CardView onField = match.card(faerieId);
+        final boolean faerieOnField = onField != null && onField.getZone() == ZoneType.Battlefield;
+        final CardView resolved = match.card(auraId);
+        final boolean auraOnField = resolved != null && resolved.getZone() == ZoneType.Battlefield;
+        if (faerieOnField && !auraOnField && aura != null) {
+            match.selectCardId(aura.getId());
+        } else if (!faerieOnField && faerie != null) {
+            match.selectCardId(faerie.getId());
+        } else if (forest != null) {
+            match.selectCardId(forest.getId());
+        } else {
+            match.ok();
+        }
+    }
+
+    /**
+     * Drives manual prompts until the Aura resolves and attaches to the Faerie:
+     * answers open priority stops through {@link #playAttachStop}, settles stack
+     * windows and mandatory selections, and answers combat prompts (the passive AI
+     * fields no creatures, so they only ever pass). Returns false when the guard
+     * ran out first.
+     */
+    private static boolean driveUntilAttached(final LiveMatch match, final int faerieId,
+                                              final int auraId) {
+        int guard = 0;
+        while (guard++ < 1200) {
+            final JsonObject prompt = match.nextManualPrompt("attach drive");
+            if (isAttached(match, faerieId, auraId)) {
+                return true;
+            }
+            final String promptKind = kind(prompt);
+            if ("SELECT_CARD".equals(promptKind) && optional(prompt) && minCount(prompt) == 0) {
+                playAttachStop(match, faerieId, auraId);
+                continue;
+            }
+            if ("SELECT_CARD".equals(promptKind)) {
+                // A mandatory selection (e.g. the cleanup discard).
+                if (hasCardCandidates(prompt)) {
+                    match.selectCardId(firstCardCandidate(prompt));
+                } else {
+                    match.ok();
+                }
+                continue;
+            }
+            if ("CONFIRM".equals(promptKind)) {
+                match.ok();
+                continue;
+            }
+            if ("ATTACK".equals(promptKind)) {
+                if (hasCardCandidates(prompt)) {
+                    match.alphaStrike();
+                } else {
+                    match.ok();
+                }
+                continue;
+            }
+            if ("BLOCK".equals(promptKind)) {
+                if (hasCardCandidates(prompt)) {
+                    match.selectCardId(firstCardCandidate(prompt));
+                }
+                match.ok();
+                continue;
+            }
+            throw new AssertionError("unexpected prompt in the attach drive: "
+                    + promptKind + " " + message(prompt) + "; wire=" + match.tee.recent(8));
+        }
+        return false;
+    }
+
+    /**
+     * Whether the live decode shows the Aura resolved and attached: both cards on
+     * the battlefield, the Aura's {@code EntityAttachedTo} naming the Faerie, and
+     * the Faerie's {@code AttachedCards} naming the Aura back.
+     */
+    private static boolean isAttached(final LiveMatch match, final int faerieId, final int auraId) {
+        final CardView aura = match.card(auraId);
+        final CardView faerie = match.card(faerieId);
+        if (aura == null || faerie == null
+                || aura.getZone() != ZoneType.Battlefield
+                || faerie.getZone() != ZoneType.Battlefield) {
+            return false;
+        }
+        final GameEntityView host = aura.getEntityAttachedTo();
+        return host != null && host.getId() == faerieId
+                && faerie.getAttachedCards().stream().anyMatch(c -> c.getId() == auraId);
+    }
+
+    private static List<CardView> handCards(final PlayerView human) {
+        final List<CardView> cards = new ArrayList<>();
+        human.getHand().forEach(cards::add);
+        return cards;
+    }
+
+    private static int findHandCardId(final PlayerView human, final String name) {
+        for (final CardView card : handCards(human)) {
+            if (name.equals(card.getName())) {
+                return card.getId();
+            }
+        }
+        return -1;
+    }
+
+    private static void startDaemon(final String name, final java.io.InputStream stream,
+                                    final java.util.function.Consumer<String> onLine) {
+        final Thread thread = new Thread(() -> {
+            try (final BufferedReader reader =
+                         new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    onLine.accept(line);
+                }
+            } catch (final IOException ignored) {
+                // the process is going away; the drain thread is best-effort
+            }
+        }, name);
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static Path findForgeRoot() {
+        Path dir = Path.of(System.getProperty("user.dir")).toAbsolutePath();
+        while (dir != null) {
+            if (Files.isDirectory(dir.resolve("forge-gui/res/cardsfolder"))) {
+                return dir;
+            }
+            dir = dir.getParent();
+        }
+        return null;
+    }
+
+    private static Path findServerBinary(final Path forgeRoot) {
+        final Path target = forgeRoot.resolveSibling("forge-rs").resolve("target");
+        for (final String profile : List.of("debug", "release")) {
+            for (final String name : List.of("forge-server", "forge-server.exe")) {
+                final Path binary = target.resolve(profile).resolve(name);
+                if (Files.isExecutable(binary)) {
+                    return binary;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static File findLanguagesDirectory() {
+        for (final Path path : List.of(
+                Path.of("res/languages"),
+                Path.of("../forge-gui/res/languages"),
+                Path.of("../../forge-gui/res/languages"))) {
+            if (Files.isDirectory(path)) {
+                return path.toFile();
+            }
+        }
+        return null;
+    }
+}
