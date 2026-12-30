@@ -38,6 +38,7 @@ public final class RustGameController implements IGameController {
     private volatile PlayerView endTurnPlayer;
     private volatile boolean attackStagingArmed;
     private volatile java.util.Set<Integer> stagedAttackCardIds = java.util.Set.of();
+    private volatile boolean payManaMode;
 
     public RustGameController(final RustClient client) {
         this.client = client;
@@ -105,6 +106,24 @@ public final class RustGameController implements IGameController {
         return !stagedAttackCardIds.isEmpty();
     }
 
+    /**
+     * Arms PayMana mode while the Rust server's PAY_MANA prompt is up:
+     * {@link #selectCard} and {@link #useMana} then skip the prompt-clearing
+     * hook, because the server re-emits the PAY_MANA prompt (via a snapshot)
+     * after every source tap and floating-mana spend — wiping the prompt UI
+     * in between would flicker it away until the re-emit arrives. The session
+     * arms this while the PAY_MANA prompt shows and clears it with any other
+     * prompt or a torn-down prompt UI.
+     */
+    void armPayMana() {
+        this.payManaMode = true;
+    }
+
+    /** Disarms PayMana mode (any other prompt or a torn-down prompt UI). */
+    void clearPayMana() {
+        this.payManaMode = false;
+    }
+
     @Override
     public YieldController getYieldController() {
         return yieldController;
@@ -112,10 +131,18 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void useMana(final byte color) {
-        sendAction(objectAction("UseMana", fields(
+        final JsonElement useMana = objectAction("UseMana", fields(
                 new String[]{"color"},
                 new JsonElement[]{new JsonPrimitive(color)}
-        )));
+        ));
+        if (payManaMode) {
+            // The server keeps the PAY_MANA prompt up for a floating-mana
+            // spend (the mana stays in the pool until Ok casts), so don't
+            // clear the payment prompt UI prematurely.
+            sendControlAction(useMana);
+        } else {
+            sendAction(useMana);
+        }
     }
 
     @Override
@@ -164,10 +191,18 @@ public final class RustGameController implements IGameController {
             }
             stagedAttackCardIds = java.util.Set.copyOf(next);
         }
-        sendAction(objectAction("SelectCard", fields(
+        final JsonElement selectCard = objectAction("SelectCard", fields(
                 new String[]{"card", "otherCards"},
                 new JsonElement[]{new JsonPrimitive(cardView.getId()), otherCards}
-        )));
+        ));
+        if (payManaMode) {
+            // Tapping a mana source re-emits the PAY_MANA prompt via a
+            // snapshot, so keep the payment prompt up instead of clearing it
+            // (native InputPayMana keeps the prompt through each tap).
+            sendControlAction(selectCard);
+        } else {
+            sendAction(selectCard);
+        }
         return true;
     }
 

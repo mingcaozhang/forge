@@ -983,6 +983,120 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
+    public void payManaPromptMakesSourcesClickableAndKeepsPaymentPromptAcrossTaps() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40}},"prompt":{"kind":"PAY_MANA","playerId":0,"message":"Pay {2}{G} for Grizzly Bears","cardCandidates":[10,11],"minCount":0,"maxCount":1,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"DeclareAttackers","GameOver":false}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[12],"minCount":0,"maxCount":5,"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final int[] hookCalls = {0};
+            controller.setOnActionSent(() -> hookCalls[0]++);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            // The untapped mana sources ride cardCandidates: the remaining-cost
+            // message shows, nothing is highlighted (native InputPayMana marks
+            // only auto-payable sources), and OK (auto-pay the remainder) /
+            // Cancel (abort + revert taps) are both enabled.
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView forest = new CardView(10, session.getTracker());
+            final CardView mountain = new CardView(11, session.getTracker());
+            final CardView bear = new CardView(12, session.getTracker());
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, forest);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 11, mountain);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 12, bear);
+            session.surfacePrompt();
+            Mockito.verify(gui).showPromptMessage(human, "Pay {2}{G} for Grizzly Bears");
+            final ArgumentCaptor<Selection> selectionCaptor = ArgumentCaptor.forClass(Selection.class);
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getValue()).isEqualTo(Selection.NONE);
+            Mockito.verify(gui).updateButtons(human, true, true, true);
+
+            // Only the offered sources are clickable. Tapping one sends
+            // SelectCard WITHOUT firing the prompt-clearing hook: the server
+            // re-emits the PAY_MANA prompt via a snapshot after every tap, so
+            // wiping the prompt UI in between would flicker it away.
+            assertThat(controller.selectCard(bear, null, null)).isFalse();
+            assertThat(output.toString()).isEmpty();
+            assertThat(controller.selectCard(forest, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+            assertThat(controller.selectCard(mountain, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(11);
+            assertThat(hookCalls[0]).isZero();
+
+            // Floating mana pool icons route through useMana; during PAY_MANA
+            // that also skips the hook (the server re-emits the prompt).
+            controller.useMana((byte) 3);
+            assertThat(actionObject(output).get("color").getAsInt()).isEqualTo(3);
+            assertThat(hookCalls[0]).isZero();
+
+            // Ok/Cancel consume the payment prompt: they fire the hook (the
+            // launcher's clearPromptUi) — Ok auto-taps the deficit and casts,
+            // Cancel aborts and reverts the payment taps server-side.
+            controller.selectButtonOk();
+            assertThat(actionLine(output)).isEqualTo("Ok");
+            assertThat(hookCalls[0]).isEqualTo(1);
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+            assertThat(hookCalls[0]).isEqualTo(2);
+
+            // Any other prompt disarms PayMana mode: under the next prompt the
+            // card click and pool click fire the hook again like any
+            // prompt-consuming action.
+            session.applyNextLine();
+            session.surfacePrompt();
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(12);
+            assertThat(hookCalls[0]).isEqualTo(3);
+            controller.useMana((byte) 1);
+            assertThat(actionObject(output).get("color").getAsInt()).isEqualTo(1);
+            assertThat(hookCalls[0]).isEqualTo(4);
+        }
+    }
+
+    @Test
+    public void tornDownPaymentPromptDisarmsPayManaModeSoStrayManaClicksClearUiAgain() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"PAY_MANA","playerId":0,"message":"Pay {G} for Llanowar Elves","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":false}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+            // Production wiring (RustGameLauncher): every prompt-consuming
+            // action tears the prompt UI down.
+            controller.setOnActionSent(session::clearPromptUi);
+
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView forest = new CardView(10, session.getTracker());
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, forest);
+            session.surfacePrompt();
+
+            // A source tap keeps the prompt up (no hook), then Cancel consumes
+            // the payment prompt: clearPromptUi tears the UI down and disarms
+            // PayMana mode.
+            assertThat(controller.selectCard(forest, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+            Mockito.verify(gui).updateButtons(human, false, false, false);
+
+            // With PayMana mode disarmed, a stray floating-mana click after
+            // the teardown goes through the prompt-clearing path again.
+            controller.useMana((byte) 1);
+            assertThat(actionObject(output).get("color").getAsInt()).isEqualTo(1);
+            Mockito.verify(gui, Mockito.times(2)).updateButtons(human, false, false, false);
+        }
+    }
+
+    @Test
     public void syncMatchChromeUpdatesStackAndSurfacePromptGuardsCancelButton() throws IOException {
         final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
         final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);

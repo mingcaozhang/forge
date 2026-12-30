@@ -356,6 +356,15 @@ public final class RustGameSession implements AutoCloseable {
             } else {
                 controller.clearAttackStaging();
             }
+            if ("PAY_MANA".equals(kind)) {
+                // Arm PayMana mode so source taps and floating-mana clicks
+                // skip the prompt-clearing hook: the server re-emits the
+                // PAY_MANA prompt via a snapshot after every tap, and wiping
+                // the prompt UI in between would flicker it away.
+                controller.armPayMana();
+            } else {
+                controller.clearPayMana();
+            }
         }
         final String messageText = promptMessage(prompt);
         final int minCount = promptInt(prompt, "minCount", 0);
@@ -454,6 +463,25 @@ public final class RustGameSession implements AutoCloseable {
                 gui.setSelection(new Selection(List.of(), minCount, effectiveMax, targets, List.of(), List.of()));
                 gui.showPromptMessage(human, messageText);
                 gui.updateButtons(human, optional || minCount == 0, true, false);
+            }
+            case "PAY_MANA" -> {
+                // Interactive mana payment (native InputPayMana): the untapped
+                // mana sources the server offers as cardCandidates are the only
+                // clickable cards — clicking one taps it for the first color it
+                // produces (SelectCard, session/mana.rs). Floating mana pool
+                // icons route through controller.useMana(byte) and the server
+                // re-emits the prompt for either click. Selection.NONE keeps
+                // the sources un-highlighted while the allowed-selection filter
+                // still admits the candidate clicks. OK auto-taps the remaining
+                // deficit and casts; Cancel aborts the cast and reverts the
+                // payment taps (server-side).
+                updateAllowedSelections(
+                        resolveIntIds(prompt, "cardCandidates"),
+                        java.util.Set.of(),
+                        java.util.Set.of());
+                gui.setSelection(Selection.NONE);
+                gui.showPromptMessage(human, messageText);
+                gui.updateButtons(human, true, true, true);
             }
             case "MULLIGAN" -> {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
@@ -717,6 +745,7 @@ public final class RustGameSession implements AutoCloseable {
         updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
         if (controller != null) {
             controller.clearEndTurnOnCancel();
+            controller.clearPayMana();
         }
         if (tracker == null) {
             return;
