@@ -672,6 +672,122 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
+    public void selectPlayerAnyTargetPromptMarksAndAcceptsCardCandidatesAlongsidePlayers() throws IOException {
+        // The wire contract for an "any target" spell (Lightning Bolt): a
+        // SELECT_PLAYER prompt that also carries the creature/planeswalker
+        // candidates, so Swing must let the human click either kind of target.
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40}},"prompt":{"kind":"SELECT_PLAYER","playerId":0,"message":"Lightning Bolt (123) - Select any target","playerCandidates":[1],"cardCandidates":[10],"minCount":1,"maxCount":1,"optional":false}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final PlayerView ai = new PlayerView(1, session.getTracker());
+            final CardView bear = new CardView(10, session.getTracker());
+            bear.set(TrackableProperty.Zone, ZoneType.Battlefield);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 1, ai);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, bear);
+            session.surfacePrompt();
+
+            // The Selection marks both the player targets and the card candidates.
+            final ArgumentCaptor<Selection> selectionCaptor = ArgumentCaptor.forClass(Selection.class);
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getValue().targets()).containsExactly(ai);
+            assertThat(selectionCaptor.getValue().cards()).containsExactly(bear);
+            assertThat(selectionCaptor.getValue().actionable()).containsExactly(bear);
+
+            // Clicking the creature target sends SelectCard (the Rust session
+            // accepts either answer while target selection is pending)...
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+            // ...and clicking the player target still sends SelectPlayer.
+            controller.selectPlayer(ai, null);
+            assertThat(actionObject(output).get("player").getAsInt()).isEqualTo(1);
+            // A non-candidate card stays unclickable.
+            assertThat(controller.selectCard(new CardView(99, session.getTracker()), null, null)).isFalse();
+        }
+    }
+
+    @Test
+    public void passPrioritySelectCardWithGraveyardFlashbackCandidateKeepsTabletopNotModal() throws IOException {
+        // A main-phase pass-priority stop whose candidates include a Flashback
+        // card in the Graveyard must NOT hijack into the modal picker: native
+        // InputPassPriority keeps the tabletop, marks no cards, and the
+        // graveyard click still routes through the controller.
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Main phase — you may act","cardCandidates":[10,11],"minCount":0,"maxCount":1,"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView bolt = new CardView(10, session.getTracker());
+            bolt.set(TrackableProperty.Zone, ZoneType.Hand);
+            final CardView flashback = new CardView(11, session.getTracker());
+            flashback.set(TrackableProperty.Zone, ZoneType.Graveyard);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, bolt);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 11, flashback);
+            session.surfacePrompt();
+
+            // No modal picker: the pass-priority stop stays on the tabletop.
+            Mockito.verify(gui, Mockito.never()).getChoices(
+                    Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyList());
+            // Native InputPassPriority marks no cards.
+            final ArgumentCaptor<Selection> selectionCaptor = ArgumentCaptor.forClass(Selection.class);
+            Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
+            assertThat(selectionCaptor.getAllValues()).containsExactly(Selection.NONE);
+            // The End Turn treatment is unchanged.
+            Mockito.verify(gui).updateButtons(human, "OK", "End Turn", true, true, true);
+            // Playable hand cards and the graveyard Flashback card both stay
+            // clickable through the controller's allowed-selection filter.
+            assertThat(controller.selectCard(bolt, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+            assertThat(controller.selectCard(flashback, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(11);
+        }
+    }
+
+    @Test
+    public void passPrioritySelectCardWithAllOffTabletopCandidatesStillOpensModalPicker() throws IOException {
+        // When every candidate of an optional stop is hidden (a MayPlay card in
+        // Exile), no tabletop click can land, so the modal picker is still the
+        // only way to answer.
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"May you play this card?","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final CardView mayPlay = new CardView(10, session.getTracker());
+            mayPlay.set(TrackableProperty.Zone, ZoneType.Exile);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, mayPlay);
+            Mockito.when(gui.getChoices(Mockito.eq("May you play this card?"), Mockito.eq(0), Mockito.eq(1), Mockito.anyList()))
+                    .thenReturn(List.of(mayPlay));
+            session.surfacePrompt();
+
+            final JsonObject selectCard = actionObject(output);
+            assertThat(selectCard.get("card").getAsInt()).isEqualTo(10);
+        }
+    }
+
+    @Test
     public void chooseColorOptionNumberAndOrderPromptsRouteThroughChoiceDialog() throws IOException {
         final String input = """
                 {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CHOOSE_COLOR","playerId":0,"message":"Choose a color","stringCandidates":["White","Blue"],"minCount":1,"maxCount":1,"optional":false}}

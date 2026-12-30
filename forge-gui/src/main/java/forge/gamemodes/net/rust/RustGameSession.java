@@ -371,8 +371,16 @@ public final class RustGameSession implements AutoCloseable {
                         resolveIntIds(prompt, "cardCandidates"),
                         resolveIntIds(prompt, "playerCandidates"),
                         java.util.Set.of());
-                final boolean offTabletop = "SELECT_CARD".equals(kind) && hasOffTabletopCandidate(cards);
-                if ("SELECT_CARD".equals(kind) && optional && minCount == 0 && !offTabletop) {
+                // Only a real choice prompt (non-pass-priority) with hidden-zone
+                // candidates warrants the modal picker; a pass-priority stop keeps
+                // the tabletop even when a Flashback card sits in the Graveyard or a
+                // MayPlay card in Exile — unless every candidate is hidden, in which
+                // case no click can land and the modal is the only way to answer.
+                final boolean passPriority = optional && minCount == 0;
+                final boolean offTabletop = "SELECT_CARD".equals(kind)
+                        && hasOffTabletopCandidate(cards)
+                        && (!passPriority || allCandidatesOffTabletop(cards));
+                if ("SELECT_CARD".equals(kind) && passPriority && !offTabletop) {
                     // Normal pass-priority (Main1/Main2/response window): native
                     // InputPassPriority marks no cards, so Swing must not paint
                     // highlight borders around every playable card. Clicking
@@ -422,13 +430,17 @@ public final class RustGameSession implements AutoCloseable {
                 }
             }
             case "SELECT_PLAYER" -> {
+                // An "any target" spell (e.g. Lightning Bolt) rides a SELECT_PLAYER
+                // prompt that also carries the creature/planeswalker candidates, so
+                // both the player targets and the card targets must be selectable.
+                final List<CardView> cards = resolveCardCandidates(prompt);
                 final List<TrackableObject> targets = resolvePlayerCandidates(prompt);
                 updateAllowedSelections(
-                        java.util.Set.of(),
+                        resolveIntIds(prompt, "cardCandidates"),
                         resolveIntIds(prompt, "playerCandidates"),
                         java.util.Set.of());
                 final int effectiveMax = maxCount > 0 ? maxCount : 1;
-                gui.setSelection(new Selection(List.of(), minCount, effectiveMax, targets, List.of(), List.of()));
+                gui.setSelection(new Selection(cards, minCount, effectiveMax, targets, List.of(), cards));
                 gui.showPromptMessage(human, messageText);
                 gui.updateButtons(human, optional || minCount == 0, true, false);
             }
@@ -593,6 +605,19 @@ public final class RustGameSession implements AutoCloseable {
             }
         }
         return false;
+    }
+
+    private static boolean allCandidatesOffTabletop(final List<CardView> cards) {
+        if (cards.isEmpty()) {
+            return false;
+        }
+        for (final CardView card : cards) {
+            final ZoneType zone = card.getZone();
+            if (zone == null || TABLETOP_ZONES.contains(zone)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
