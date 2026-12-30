@@ -7,6 +7,7 @@ import forge.game.GameLogEntry;
 import forge.game.GameLogEntryType;
 import forge.game.card.CardView;
 import forge.game.card.CounterType;
+import forge.game.combat.CombatView;
 import forge.game.player.PlayerView;
 import forge.game.spellability.StackItemView;
 import forge.gamemodes.net.IRemote;
@@ -168,6 +169,62 @@ public class RustSwingOverlayShould {
             assertSingleArc(arcs(overlay, "arcsFoeAtk"), 100, 100, 300, 300);
             assertEquals(arcs(overlay, "arcsFriend").size(), 0);
             assertEquals(arcs(overlay, "arcsFoeDef").size(), 0);
+        }
+    }
+
+    /**
+     * (4b) SU3 — A staged attack against a planeswalker draws the red
+     * foe-attacking arc (attacker → planeswalker), and the blocker-staging
+     * delta updating the live CombatView adds the green foe-blocking arc
+     * (planned blocker → attacker) on the next assembly pass.
+     */
+    @Test(timeOut = 300_000)
+    public void stagedAttackAgainstPlaneswalkerAndBlockerBuildsCombatArcs() throws Exception {
+        final String input = snapshot(
+                "\"805306375\":{\"Turn\":1,\"Phase\":\"DeclareAttackers\",\"GameOver\":false,"
+                        + "\"CombatView\":{\"bandAttackerIds\":[[10]],\"bandDefenderRefs\":[[0,12]],"
+                        + "\"bandBlockerIds\":[null],\"bandPlannedBlockerIds\":[null]}}",
+                "\"268435456\":{\"Name\":\"You\",\"Life\":20,\"Opponents\":[1]}",
+                "\"268435457\":{\"Name\":\"AI\",\"Life\":20,\"Opponents\":[0]}",
+                "\"10\":{\"Name\":\"Ally\",\"Owner\":1,\"Controller\":1,\"Zone\":\"Battlefield\",\"Attacking\":true}",
+                "\"11\":{\"Name\":\"Blocker\",\"Owner\":0,\"Controller\":0,\"Zone\":\"Battlefield\"}",
+                "\"12\":{\"Name\":\"Enemy PW\",\"Owner\":0,\"Controller\":0,\"Zone\":\"Battlefield\"}")
+                + "\n{\"line\":\"delta\",\"version\":2,\"sequenceNumber\":1,\"objectDeltas\":{"
+                + "\"805306375\":{\"CombatView\":{\"bandAttackerIds\":[[10]],\"bandDefenderRefs\":[[0,12]],"
+                + "\"bandBlockerIds\":[null],\"bandPlannedBlockerIds\":[[11]]}}}}";
+        try (Fixture f = new Fixture(input)) {
+            final CardView attacker = f.session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            final CardView blocker = f.session.getTracker().getObj(TrackableTypes.CardViewType, 11);
+            final CardView planeswalker = f.session.getTracker().getObj(TrackableTypes.CardViewType, 12);
+            assertNotNull(attacker, "expected attacker card 10");
+            assertNotNull(blocker, "expected blocker card 11");
+            assertNotNull(planeswalker, "expected planeswalker card 12");
+
+            final Map<Integer, Point> endpoints = new HashMap<>();
+            endpoints.put(10, new Point(100, 100));
+            endpoints.put(11, new Point(200, 200));
+            endpoints.put(12, new Point(300, 300));
+
+            // Staged attacker vs the planeswalker defender: the red
+            // foe-attacking arc runs attacker → planeswalker; no block arcs yet.
+            final TargetingOverlay overlay = new TargetingOverlay(Mockito.mock(CMatchUI.class));
+            overlay.addArcsForCard(attacker, endpoints, f.session.getGameView().getCombat());
+            assertSingleArc(arcs(overlay, "arcsFoeAtk"), 100, 100, 300, 300);
+            assertEquals(arcs(overlay, "arcsFriend").size(), 0);
+            assertEquals(arcs(overlay, "arcsFoeDef").size(), 0);
+
+            // The blocker-staging delta updates the live CombatView: the green
+            // foe-blocking arc (planned blocker → attacker) joins the red arc
+            // on the next overlay assembly.
+            f.session.applyNextLine();
+            final CombatView staged = f.session.getGameView().getCombat();
+            assertNotNull(staged.getPlannedBlockers(attacker), "expected the planned blocker to decode");
+            assertEquals(staged.getPlannedBlockers(attacker).size(), 1);
+            assertSame(staged.getPlannedBlockers(attacker).iterator().next(), blocker);
+            final TargetingOverlay blockOverlay = new TargetingOverlay(Mockito.mock(CMatchUI.class));
+            blockOverlay.addArcsForCard(attacker, endpoints, staged);
+            assertSingleArc(arcs(blockOverlay, "arcsFoeAtk"), 100, 100, 300, 300);
+            assertSingleArc(arcs(blockOverlay, "arcsFoeDef"), 200, 200, 100, 100);
         }
     }
 

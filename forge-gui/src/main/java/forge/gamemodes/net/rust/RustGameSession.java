@@ -38,7 +38,8 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class RustGameSession implements AutoCloseable {
 
-    private static final int HUMAN_SEAT = 0;
+    /** Seat the human plays; package-private so {@link RustGameController} can filter defender clicks. */
+    static final int HUMAN_SEAT = 0;
 
     /** Zones whose cards are clickable on the tabletop; anything else needs a modal picker. */
     private static final java.util.Set<ZoneType> TABLETOP_ZONES = java.util.Set.of(

@@ -9,6 +9,7 @@ import forge.game.phase.PhaseType;
 import forge.game.player.PlayerView;
 import forge.game.spellability.SpellAbilityView;
 import forge.game.spellability.StackItemView;
+import forge.game.zone.ZoneType;
 import forge.gamemodes.match.DrawOfferMessage;
 import forge.gamemodes.match.NextGameDecision;
 import forge.gamemodes.match.YieldController;
@@ -107,6 +108,24 @@ public final class RustGameController implements IGameController {
     }
 
     /**
+     * Whether an ATTACK-prompt click stages this card in the mirror: only the
+     * human's own battlefield creatures toggle as attackers. The Rust server
+     * also lists opponent planeswalkers in the ATTACK prompt's cardCandidates
+     * as defender clicks (CR 508.1b; session/combat.rs {@code stage_attackers})
+     * — those set the session's current attack defender server-side and must
+     * not be confused with staged attackers. A card whose controller has not
+     * resolved yet is treated as the human's so tracker lag cannot silently
+     * disable staging (the live server always sends Controller for every card).
+     */
+    private static boolean isOwnBattlefieldAttackCandidate(final CardView card) {
+        if (card.getZone() != ZoneType.Battlefield) {
+            return false;
+        }
+        final PlayerView controller = card.getController();
+        return controller == null || controller.getId() == RustGameSession.HUMAN_SEAT;
+    }
+
+    /**
      * Arms PayMana mode while the Rust server's PAY_MANA prompt is up:
      * {@link #selectCard} and {@link #useMana} then skip the prompt-clearing
      * hook, because the server re-emits the PAY_MANA prompt (via a snapshot)
@@ -170,21 +189,32 @@ public final class RustGameController implements IGameController {
         }
         JsonArray otherCards = new JsonArray();
         final java.util.Set<Integer> sent = new java.util.HashSet<>();
+        final java.util.Set<Integer> staging = new java.util.HashSet<>();
         sent.add(cardView.getId());
+        if (isOwnBattlefieldAttackCandidate(cardView)) {
+            staging.add(cardView.getId());
+        }
         if (otherCardViewsToSelect != null) {
             for (CardView other : otherCardViewsToSelect) {
                 if (other != null && (allowed == null || allowed.contains(other.getId()))) {
                     otherCards.add(other.getId());
                     sent.add(other.getId());
+                    if (isOwnBattlefieldAttackCandidate(other)) {
+                        staging.add(other.getId());
+                    }
                 }
             }
         }
         if (attackStagingArmed) {
             // Mirror the session's stage_attackers toggle (a click stages, a
             // re-click recalls) so the ATTACK prompt's second button tracks the
-            // staging across re-emits like native InputAttack.
+            // staging across re-emits like native InputAttack. Only the human's
+            // own battlefield cards toggle: the ATTACK prompt also offers
+            // opponent planeswalkers as defender clicks (CR 508.1b —
+            // stage_attackers sets the session's current attack defender
+            // server-side), and those must never enter the attacker mirror.
             final java.util.Set<Integer> next = new java.util.HashSet<>(stagedAttackCardIds);
-            for (final int id : sent) {
+            for (final int id : staging) {
                 if (!next.remove(id)) {
                     next.add(id);
                 }

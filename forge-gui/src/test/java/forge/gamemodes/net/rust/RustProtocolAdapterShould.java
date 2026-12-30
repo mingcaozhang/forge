@@ -628,6 +628,113 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
+    public void attackStagingMirrorIgnoresOpponentPlaneswalkerDefenderClicks() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"},"67108875":{"Name":"Jace, Memorial Genius"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10,12],"minCount":0,"maxCount":2,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"},"67108875":{"Name":"Jace, Memorial Genius"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10,12],"minCount":0,"maxCount":2,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"},"67108875":{"Name":"Jace, Memorial Genius"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10,12],"minCount":0,"maxCount":2,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":3,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"COMBAT_DECLARE_ATTACKERS","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40},"67108874":{"Name":"Grizzly Bears"},"67108875":{"Name":"Jace, Memorial Genius"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10,12],"minCount":0,"maxCount":2,"optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            // 1. The ATTACK prompt offers the human's Grizzly Bears AND the AI's
+            //    planeswalker as a defender click (CR 508.1b: an attacking
+            //    creature may be redirected to a planeswalker the defender
+            //    controls; stage_attackers sets that defender server-side).
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            final PlayerView ai = new PlayerView(1, session.getTracker());
+            final CardView bear = new CardView(10, session.getTracker());
+            bear.set(TrackableProperty.Zone, ZoneType.Battlefield);
+            bear.set(TrackableProperty.Controller, human);
+            final CardView jace = new CardView(12, session.getTracker());
+            jace.set(TrackableProperty.Zone, ZoneType.Battlefield);
+            jace.set(TrackableProperty.Controller, ai);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 1, ai);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 10, bear);
+            session.getTracker().putObj(TrackableTypes.CardViewType, 12, jace);
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Alpha Strike", true, true, true);
+
+            // 2. Clicking the opponent planeswalker is a defender click: the
+            //    SelectCard goes out, but no attacker is staged — the
+            //    re-emitted prompt still reads "Alpha Strike".
+            assertThat(controller.selectCard(jace, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(12);
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui, Mockito.times(2)).updateButtons(human, "OK", "Alpha Strike", true, true, true);
+
+            // 3. With nothing staged, Cancel alpha strikes instead of recalling
+            //    — a defender click must not flip the button to "Call Back".
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("AlphaStrike");
+
+            // 4. The human's own creature still stages normally: the re-emit
+            //    reads "Call Back" (lblCallBack).
+            session.applyNextLine();
+            session.surfacePrompt();
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Call Back", true, true, true);
+        }
+    }
+
+    @Test
+    public void attackStagingSurvivesIntermediateCombatDeltaUntilReEmittedSnapshot() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"DeclareAttackers","PlayerTurn":0,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[],"bandDefenderRefs":[],"bandBlockerIds":[],"bandPlannedBlockerIds":[]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Grizzly Bears","Owner":0,"Controller":0,"Zone":"Battlefield"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"delta","version":2,"sequenceNumber":1,"objectDeltas":{"%d":{"CombatView":{"bandAttackerIds":[[10]],"bandDefenderRefs":[[1,1]],"bandBlockerIds":[null],"bandPlannedBlockerIds":[null]}}}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"DeclareAttackers","PlayerTurn":0,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[[10]],"bandDefenderRefs":[[1,1]],"bandBlockerIds":[null],"bandPlannedBlockerIds":[null]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Grizzly Bears","Owner":0,"Controller":0,"Zone":"Battlefield","Attacking":true,"Tapped":true}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, ROOT_KEY, ROOT_KEY, p0Key, p1Key, cardKey);
+
+        final StringWriter output = new StringWriter();
+        final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.syncMatchChrome();
+            session.surfacePrompt();
+            final PlayerView human = session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
+            Mockito.verify(gui).updateButtons(human, "OK", "Alpha Strike", true, true, true);
+
+            // Stage the bear; the SelectCard goes out and the mirror tracks it.
+            final CardView bear = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            assertThat(controller.selectCard(bear, null, null)).isTrue();
+
+            // The intermediate delta carries the server's live CombatView with
+            // the staged attacker: combat repaints (showCombat) on the delta
+            // alone, before any re-emitted snapshot.
+            session.applyNextLine();
+            session.syncMatchChrome();
+            assertThat(session.getGameView().getCombat().getNumAttackers()).isEqualTo(1);
+            Mockito.verify(gui, Mockito.times(2)).showCombat();
+
+            // The delta must NOT clear the staging mirror (the launcher only
+            // surfaces prompts on snapshots): the re-emitted ATTACK prompt
+            // still reads "Call Back".
+            assertThat(controller.hasStagedAttackers()).isTrue();
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Call Back", true, true, true);
+        }
+    }
+
+    @Test
     public void selectCardWithOffTabletopCandidatesOpensModalPickerAndSendsSelectCard() throws IOException {
         final String input = """
                 {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Search your library","cardCandidates":[10,11],"minCount":1,"maxCount":2,"optional":false}}
