@@ -1366,6 +1366,68 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
+    public void emptyCollectionAndDetachedEntityPayloadsDecode() {
+        final JsonObject snapshot = parse(String.format("""
+                {"sequenceNumber":1,"objects":{"%d":{"Name":"Granted","Counters":{},"EntityAttachedTo":[],"Keywords":[]}}}
+                """, ROOT_KEY));
+        final Map<TrackableProperty, Object> props =
+                RustStateDecoder.decodeSnapshot(snapshot).getNewObjects().get(ROOT_KEY);
+        final Multiset<CounterType> counters = (Multiset<CounterType>) props.get(TrackableProperty.Counters);
+        assertThat(counters).isEmpty();
+        // An empty EntityAttachedTo array is the server's explicit detach signal
+        // (view_props.rs emits [] instead of null): it must decode to the -1 id
+        // sentinel so resolveFromNetwork clears the stale host link instead of
+        // the property being skipped and the attachment surviving.
+        assertThat((int[]) props.get(TrackableProperty.EntityAttachedTo)).containsExactly(0, -1);
+        final KeywordCollectionView keywords = (KeywordCollectionView) props.get(TrackableProperty.Keywords);
+        assertThat(keywords).isSameAs(KeywordCollectionView.EMPTY);
+    }
+
+    @Test
+    public void detachedCountersKeywordsAndEntityAttachmentClearOnLaterSnapshot() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int hostKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int attachedKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 11);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Host","Owner":0,"Controller":0,"Zone":"Battlefield","Keywords":["Flying"]},"%d":{"Name":"Granted","Owner":0,"Controller":0,"Zone":"Battlefield","EntityAttachedTo":[0,10],"Counters":{"P1P1":1},"Keywords":["Vigilance"]}}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Host","Owner":0,"Controller":0,"Zone":"Battlefield","Keywords":[]},"%d":{"Name":"Granted","Owner":0,"Controller":0,"Zone":"Battlefield","EntityAttachedTo":[],"Counters":{},"Keywords":[]}}}
+                """, ROOT_KEY, p0Key, p1Key, hostKey, attachedKey, ROOT_KEY, p0Key, p1Key, hostKey, attachedKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = new ProtocolGuiGame(noOpRemote());
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+
+            final Tracker tracker = session.getTracker();
+            final CardView host = tracker.getObj(TrackableTypes.CardViewType, 10);
+            final CardView granted = tracker.getObj(TrackableTypes.CardViewType, 11);
+            assertThat(granted.getEntityAttachedTo()).isSameAs(host);
+            assertThat(granted.getCounters(CounterType.getType("P1P1"))).isEqualTo(1);
+            final KeywordCollectionView grantedKeywords =
+                    (KeywordCollectionView) granted.getProps().get(TrackableProperty.Keywords);
+            assertThat(grantedKeywords.contains(Keyword.VIGILANCE)).isTrue();
+
+            // Second snapshot: the aura detaches, its counters are removed and
+            // its granted keywords are stripped. The empty-array payloads must
+            // clear the stale trackable props instead of being skipped.
+            session.applyNextLine();
+            assertThat(granted.getEntityAttachedTo()).isNull();
+            assertThat(granted.getAttachedTo()).isNull();
+            assertThat(granted.getCounters(CounterType.getType("P1P1"))).isEqualTo(0);
+            // Empty keyword collections equal the property default, so the
+            // tracker drops the prop and reads fall back to KeywordCollectionView.EMPTY.
+            assertThat(granted.getProps()).doesNotContainKey(TrackableProperty.Keywords);
+            assertThat(host.getProps()).doesNotContainKey(TrackableProperty.Keywords);
+        }
+    }
+
+    @Test
     public void minimalStackItemsDefaultTargetCollectionsToEmpty() throws IOException {
         final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
         final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);

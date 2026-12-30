@@ -2,6 +2,7 @@ package forge.gamemodes.net.rust;
 
 import com.google.common.collect.HashMultiset;
 import com.google.common.collect.Multiset;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import forge.card.CardStateName;
@@ -337,9 +338,19 @@ final class RustStateDecoder {
      * 1=PlayerView) into the int[] form {@code resolveFromNetwork} expects for
      * GameEntityViewType properties such as EntityAttachedTo; malformed refs
      * are skipped (null) rather than stored bogus.
+     *
+     * <p>An empty array means the server explicitly detached the entity
+     * ({@code EntityAttachedTo: []} in view_props.rs); it decodes to the
+     * {@code -1} id sentinel so {@code resolveFromNetwork} resolves to
+     * {@code null} and the stale host link clears instead of surviving the
+     * delta (null would be skipped by the property-apply path).
      */
     private static int[] gameEntityRef(final JsonElement value) {
         if (value.isJsonArray()) {
+            JsonArray array = value.getAsJsonArray();
+            if (array.isEmpty()) {
+                return new int[]{0, -1};
+            }
             List<Integer> pair = intList(value);
             if (pair.size() == 2) {
                 return new int[]{pair.get(0), pair.get(1)};

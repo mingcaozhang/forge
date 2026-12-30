@@ -353,6 +353,12 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void requestResync() {
+        // The Rust server answers `RequestResync` by re-emitting the current
+        // prompt as a fresh snapshot. Silent actions — a floating-mana spend
+        // whose pool update is a bare delta, or an undo with nothing recorded —
+        // leave no prompt to settle on, so the parity driver re-offers the stop
+        // with this exactly as `act_quiet` falls back to `request_resync`.
+        sendAction(unitAction("RequestResync"));
     }
 
     @Override
