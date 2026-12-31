@@ -546,9 +546,10 @@ public final class RustGameSession implements AutoCloseable {
             return;
         }
         // A new prompt (or the absence of one) invalidates any armed pass-priority
-        // "End Turn" state from a previous prompt.
+        // "End Turn"/"Undo (n)" state from a previous prompt.
         if (controller != null) {
             controller.clearEndTurnOnCancel();
+            controller.clearUndoOnCancel();
         }
         final JsonObject prompt = pendingPrompt;
         pendingPrompt = null;
@@ -649,12 +650,24 @@ public final class RustGameSession implements AutoCloseable {
                     // stray re-emit, so the button stays disabled like native.
                     gui.updateButtons(human, true, false, true);
                 } else if (optional && minCount == 0) {
-                    // Optional pass-priority "you may act" prompt: the second button
-                    // ends the turn (SetAutoPassUntilEndOfTurn + Ok) instead of being
-                    // a stray Cancel, mirroring native InputPassPriority's lblOK/lblEndTurn.
-                    gui.updateButtons(human, localizer.getMessage("lblOK"), localizer.getMessage("lblEndTurn"), true, true, true);
-                    if (controller != null) {
-                        controller.armEndTurnOnCancel(human);
+                    // Optional pass-priority "you may act" prompt: native
+                    // InputPassPriority.showNormalPrompt shows "Undo (n)" while
+                    // the engine can rewind (undoCount > 0, emitted by
+                    // forge-rs) and "End Turn" otherwise; the second button
+                    // dispatches UndoLastAction or the SetAutoPassUntilEndOfTurn
+                    // + Ok sequence to match.
+                    final int undoCount = promptInt(prompt, "undoCount", 0);
+                    if (undoCount > 0) {
+                        gui.updateButtons(human, localizer.getMessage("lblOK"),
+                                localizer.getMessage("lblUndo") + " (" + undoCount + ")", true, true, true);
+                        if (controller != null) {
+                            controller.armUndoOnCancel();
+                        }
+                    } else {
+                        gui.updateButtons(human, localizer.getMessage("lblOK"), localizer.getMessage("lblEndTurn"), true, true, true);
+                        if (controller != null) {
+                            controller.armEndTurnOnCancel(human);
+                        }
                     }
                 } else {
                     final boolean canOk = optional || minCount == 0;
@@ -696,16 +709,17 @@ public final class RustGameSession implements AutoCloseable {
                 // icons route through controller.useMana(byte) and the server
                 // re-emits the prompt for either click. Selection.NONE keeps
                 // the sources un-highlighted while the allowed-selection filter
-                // still admits the candidate clicks. OK auto-taps the remaining
-                // deficit and casts; Cancel aborts the cast and reverts the
-                // payment taps (server-side).
+                // still admits the candidate clicks. The Auto button (native
+                // InputPayMana's lblAuto) auto-taps the remaining deficit and
+                // casts; Cancel aborts the cast and reverts the payment taps
+                // (server-side).
                 updateAllowedSelections(
                         resolveIntIds(prompt, "cardCandidates"),
                         java.util.Set.of(),
                         java.util.Set.of());
                 gui.setSelection(Selection.NONE);
                 gui.showPromptMessage(human, messageText);
-                gui.updateButtons(human, true, true, true);
+                gui.updateButtons(human, localizer.getMessage("lblAuto"), localizer.getMessage("lblCancel"), true, true, true);
             }
             case "MULLIGAN" -> {
                 updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
@@ -728,11 +742,21 @@ public final class RustGameSession implements AutoCloseable {
                     gui.updateButtons(human, localizeConfirmCandidate(confirmLabels.get(0)), localizeConfirmCandidate(confirmLabels.get(1)), true, true, true);
                 } else {
                     // Pass-priority Confirm stop: no candidate pool, so the second
-                    // button ends the turn (SetAutoPassUntilEndOfTurn + Ok),
-                    // mirroring native InputPassPriority's lblOK/lblEndTurn.
-                    gui.updateButtons(human, localizer.getMessage("lblOK"), localizer.getMessage("lblEndTurn"), true, true, true);
-                    if (controller != null) {
-                        controller.armEndTurnOnCancel(human);
+                    // button shows "Undo (n)" while the engine can rewind
+                    // (undoCount > 0) and "End Turn" otherwise, mirroring native
+                    // InputPassPriority's lblOK/lblUndo/lblEndTurn.
+                    final int undoCount = promptInt(prompt, "undoCount", 0);
+                    if (undoCount > 0) {
+                        gui.updateButtons(human, localizer.getMessage("lblOK"),
+                                localizer.getMessage("lblUndo") + " (" + undoCount + ")", true, true, true);
+                        if (controller != null) {
+                            controller.armUndoOnCancel();
+                        }
+                    } else {
+                        gui.updateButtons(human, localizer.getMessage("lblOK"), localizer.getMessage("lblEndTurn"), true, true, true);
+                        if (controller != null) {
+                            controller.armEndTurnOnCancel(human);
+                        }
                     }
                 }
             }
@@ -969,6 +993,7 @@ public final class RustGameSession implements AutoCloseable {
         updateAllowedSelections(java.util.Set.of(), java.util.Set.of(), java.util.Set.of());
         if (controller != null) {
             controller.clearEndTurnOnCancel();
+            controller.clearUndoOnCancel();
             controller.clearPayMana();
         }
         if (tracker == null) {

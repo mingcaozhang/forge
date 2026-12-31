@@ -37,6 +37,7 @@ public final class RustGameController implements IGameController {
     private volatile java.util.Set<Integer> allowedPlayerIds;
     private volatile java.util.Set<Integer> allowedStackItemIds;
     private volatile PlayerView endTurnPlayer;
+    private volatile boolean undoOnCancelArmed;
     private volatile boolean attackStagingArmed;
     private volatile java.util.Set<Integer> stagedAttackCardIds = java.util.Set.of();
     private volatile boolean payManaMode;
@@ -79,6 +80,24 @@ public final class RustGameController implements IGameController {
     /** Disarms the pass-priority "End Turn" state (stale after the next prompt or action). */
     void clearEndTurnOnCancel() {
         this.endTurnPlayer = null;
+    }
+
+    /**
+     * Arms the pass-priority "Undo (n)" state: while armed, {@link
+     * #selectButtonCancel()} dispatches {@code UndoLastAction} instead of the
+     * End Turn sequence, mirroring native {@code
+     * InputPassPriority.showNormalPrompt}'s undo branch (the engine rewinds
+     * while it still has undo-stack entries). The session arms this while a
+     * pass-priority prompt surfaces with {@code undoCount > 0} and clears it
+     * with any new prompt.
+     */
+    void armUndoOnCancel() {
+        this.undoOnCancelArmed = true;
+    }
+
+    /** Disarms the pass-priority "Undo (n)" state (stale after the next prompt or action). */
+    void clearUndoOnCancel() {
+        this.undoOnCancelArmed = false;
     }
 
     /**
@@ -248,6 +267,13 @@ public final class RustGameController implements IGameController {
 
     @Override
     public void selectButtonCancel() {
+        if (undoOnCancelArmed) {
+            // Native InputPassPriority: while the engine can rewind, the
+            // second button undoes the last action instead of ending the turn.
+            this.undoOnCancelArmed = false;
+            undoLastAction();
+            return;
+        }
         final PlayerView endTurnPlayer = this.endTurnPlayer;
         if (endTurnPlayer != null) {
             this.endTurnPlayer = null;

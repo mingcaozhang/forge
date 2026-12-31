@@ -472,6 +472,67 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
+    public void passPriorityUndoCountShowsUndoButtonAndCancelRewinds() throws IOException {
+        final String input = """
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"You may act","minCount":0,"maxCount":1,"optional":true,"undoCount":2}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CONFIRM","playerId":0,"message":"Pass priority?","optional":true,"undoCount":1}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40}},"prompt":{"kind":"SELECT_PLAYER","playerId":0,"message":"Choose a target","playerCandidates":[1],"minCount":1,"maxCount":1,"optional":false}}
+                {"line":"snapshot","version":2,"sequenceNumber":3,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"CONFIRM","playerId":0,"message":"Pass priority?","optional":true}}
+                """;
+        final StringWriter output = new StringWriter();
+        final IGuiGame gui = Mockito.mock(IGuiGame.class);
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+            session.applyNextLine();
+            final PlayerView human = new PlayerView(0, session.getTracker());
+            session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
+
+            // 1. Pass-priority SELECT_CARD with undoCount=2: the second button
+            //    reads "Undo (2)" (native InputPassPriority.showNormalPrompt)
+            //    and Cancel rewinds with UndoLastAction instead of ending the
+            //    turn.
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Undo (2)", true, true, true);
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("UndoLastAction");
+            output.getBuffer().setLength(0);
+
+            // The undo arm is consumed by the dispatch: the next Cancel is plain.
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+            output.getBuffer().setLength(0);
+
+            // 2. Pass-priority CONFIRM with undoCount=1 gets the same treatment.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Undo (1)", true, true, true);
+
+            // 3. A new prompt that arms neither state clears the undo arm:
+            //    Cancel stays plain instead of rewinding.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, false, true, false);
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+            output.getBuffer().setLength(0);
+
+            // 4. Without undoCount the pass-priority CONFIRM keeps "End Turn":
+            //    Cancel dispatches SetAutoPassUntilEndOfTurn + Ok.
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "End Turn", true, true, true);
+            controller.selectButtonCancel();
+            List<String> written = lines(output);
+            assertThat(written).hasSize(2);
+            JsonObject autoPass = parse(written.get(0)).getAsJsonObject("action")
+                    .getAsJsonObject("Yield").getAsJsonObject("update").getAsJsonObject("SetAutoPassUntilEndOfTurn");
+            assertThat(autoPass.get("player").getAsInt()).isEqualTo(0);
+            assertThat(parse(written.get(1)).get("action").getAsString()).isEqualTo("Ok");
+        }
+    }
+
+    @Test
     public void normalPassPrioritySelectCardClearsHighlightSelectionWhileClicksStillWork() throws IOException {
         final String input = """
                 {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Main phase — you may act","cardCandidates":[10,11],"minCount":0,"maxCount":1,"optional":true}}
@@ -1430,7 +1491,7 @@ public class RustProtocolAdapterShould {
 
             // The untapped mana sources ride cardCandidates: the remaining-cost
             // message shows, nothing is highlighted (native InputPayMana marks
-            // only auto-payable sources), and OK (auto-pay the remainder) /
+            // only auto-payable sources), and Auto (auto-pay the remainder) /
             // Cancel (abort + revert taps) are both enabled.
             session.applyNextLine();
             final PlayerView human = new PlayerView(0, session.getTracker());
@@ -1446,7 +1507,7 @@ public class RustProtocolAdapterShould {
             final ArgumentCaptor<Selection> selectionCaptor = ArgumentCaptor.forClass(Selection.class);
             Mockito.verify(gui, Mockito.atLeastOnce()).setSelection(selectionCaptor.capture());
             assertThat(selectionCaptor.getValue()).isEqualTo(Selection.NONE);
-            Mockito.verify(gui).updateButtons(human, true, true, true);
+            Mockito.verify(gui).updateButtons(human, "Auto", "Cancel", true, true, true);
 
             // Only the offered sources are clickable. Tapping one sends
             // SelectCard WITHOUT firing the prompt-clearing hook: the server
