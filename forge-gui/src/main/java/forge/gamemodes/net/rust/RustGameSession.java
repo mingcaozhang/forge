@@ -17,6 +17,8 @@ import forge.game.GameType;
 import forge.game.GameView;
 import forge.game.card.CardView;
 import forge.game.combat.CombatView;
+import forge.game.keyword.KeywordCollectionView;
+import forge.game.keyword.KeywordView;
 import forge.game.phase.PhaseType;
 import forge.game.player.PlayerView;
 import forge.game.spellability.StackItemView;
@@ -25,6 +27,7 @@ import forge.gamemodes.match.Selection;
 import forge.gamemodes.net.DeltaPacket;
 import forge.gui.interfaces.IGuiGame;
 import forge.item.PaperCard;
+import forge.player.PlayerZoneUpdate;
 import forge.trackable.TrackableObject;
 import forge.trackable.Tracker;
 import forge.trackable.TrackableProperty;
@@ -33,7 +36,12 @@ import forge.util.Localizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -57,6 +65,23 @@ public final class RustGameSession implements AutoCloseable {
             "Baseline Bear", "Grizzly Bears"
     );
     private static final Map<String, CardMeta> REAL_CARD_META_CACHE = new ConcurrentHashMap<>();
+
+    /**
+     * Reverse {@link ZoneType#getTrackableProperty()} lookup so a changed player
+     * zone-collection property maps back to the zone whose panel to refresh (SU6).
+     */
+    private static final Map<TrackableProperty, ZoneType> ZONE_BY_PROPERTY = buildZoneByProperty();
+
+    private static Map<TrackableProperty, ZoneType> buildZoneByProperty() {
+        final Map<TrackableProperty, ZoneType> byProperty = new EnumMap<>(TrackableProperty.class);
+        for (final ZoneType zone : ZoneType.values()) {
+            final TrackableProperty property = zone.getTrackableProperty();
+            if (property != null) {
+                byProperty.putIfAbsent(property, zone);
+            }
+        }
+        return byProperty;
+    }
 
     /**
      * Paper set types preferred for bridge art when several paper printings exist
@@ -91,6 +116,15 @@ public final class RustGameSession implements AutoCloseable {
     private String outcome;
     private String error;
     private JsonObject pendingPrompt;
+
+    /**
+     * Shadow baseline of the last applied line's decoded property maps per delta
+     * key (SU6). A re-emitted snapshot (stray clicks, resyncs) carries the full
+     * state of every object, so presence alone cannot mean "changed"; each line
+     * is diffed against this baseline and only objects that actually differ drive
+     * the incremental GUI update channels.
+     */
+    private final Map<Integer, Map<TrackableProperty, Object>> lastAppliedProps = new HashMap<>();
 
     public RustGameSession(final RustClient client, final IGuiGame gui) {
         this(client, gui, null);
@@ -256,13 +290,13 @@ public final class RustGameSession implements AutoCloseable {
         }
         DeltaPacket packet = RustStateDecoder.decodeSnapshot(payload, tracker);
         applyRealCardIdentity(packet);
+        final Set<Integer> changedKeys = computeChangedObjectKeys(packet);
         gui.applyDelta(packet);
+        dispatchIncrementalUpdates(packet, changedKeys);
+        recordAppliedProps(packet);
         applyLogEntries(payload);
         lastSequence = packet.getSequenceNumber();
         pendingPrompt = extractPrompt(payload);
-        // Snapshots replace the full board each turn, so re-drive setGameView to
-        // run refreshAllViews() (hand + battlefield card panels).
-        gui.setGameView(gameView);
     }
 
     private void applyDelta(final JsonObject payload) {
@@ -271,15 +305,189 @@ public final class RustGameSession implements AutoCloseable {
         }
         DeltaPacket packet = RustStateDecoder.decodeDelta(payload);
         applyRealCardIdentity(packet);
+        final Set<Integer> changedKeys = computeChangedObjectKeys(packet);
         gui.applyDelta(packet);
+        dispatchIncrementalUpdates(packet, changedKeys);
+        recordAppliedProps(packet);
         applyLogEntries(payload);
         lastSequence = packet.getSequenceNumber();
         pendingPrompt = null;
-        // Re-driving setGameView (same view instance) makes the match screen run
-        // refreshAllViews(), which reconciles the hand and battlefield card panels
-        // with the updated trackable collections. The observer-driven zone count
-        // labels update on their own, but the CardPanel areas only refresh here.
-        gui.setGameView(gameView);
+    }
+
+    /**
+     * Delta keys whose decoded property maps differ from the shadow baseline (SU6).
+     * New objects always count as changed (the GUI just created or replaced them);
+     * already-seen objects are compared property-by-property, so a re-emitted
+     * snapshot whose state is identical to the last applied line yields nothing.
+     */
+    private Set<Integer> computeChangedObjectKeys(final DeltaPacket packet) {
+        final Set<Integer> changed = new LinkedHashSet<>();
+        changed.addAll(packet.getNewObjects().keySet());
+        for (final Map.Entry<Integer, Map<TrackableProperty, Object>> entry : packet.getObjectDeltas().entrySet()) {
+            if (!propsEqual(lastAppliedProps.get(entry.getKey()), entry.getValue())) {
+                changed.add(entry.getKey());
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * Dispatches the four incremental GUI update channels for the changed objects
+     * of one decoded line (SU6), replacing the former per-line {@code setGameView}
+     * re-drive that ran {@code refreshAllViews()} and tore down every PlayArea and
+     * VHand (card flashing on each click). Turn/phase/stack/combat chrome stays
+     * with {@link #syncMatchChrome()}.
+     */
+    private void dispatchIncrementalUpdates(final DeltaPacket packet, final Set<Integer> changedKeys) {
+        if (changedKeys.isEmpty()) {
+            return;
+        }
+        final List<PlayerZoneUpdate> zones = new ArrayList<>();
+        final Set<PlayerView> lives = new LinkedHashSet<>();
+        final Set<PlayerView> manaPools = new LinkedHashSet<>();
+        final Set<CardView> cards = new LinkedHashSet<>();
+        for (final int deltaKey : changedKeys) {
+            final int objectType = DeltaPacket.getTypeFromDeltaKey(deltaKey);
+            final int objectId = DeltaPacket.getIdFromDeltaKey(deltaKey);
+            final Map<TrackableProperty, Object> previous = lastAppliedProps.get(deltaKey);
+            final Map<TrackableProperty, Object> props = packetProps(packet, deltaKey);
+            switch (objectType) {
+                case DeltaPacket.TYPE_PLAYER_VIEW -> {
+                    if (props == null) {
+                        break;
+                    }
+                    final PlayerView player = tracker.getObj(TrackableTypes.PlayerViewType, objectId);
+                    if (player == null) {
+                        break;
+                    }
+                    // updateLives drives the details panel (life + poison counters),
+                    // mirroring the native Poisoned/PlayerCounters events.
+                    if (propertyChanged(previous, props, TrackableProperty.Life)
+                            || propertyChanged(previous, props, TrackableProperty.Counters)) {
+                        lives.add(player);
+                    }
+                    if (propertyChanged(previous, props, TrackableProperty.Mana)) {
+                        manaPools.add(player);
+                    }
+                    for (final TrackableProperty prop : props.keySet()) {
+                        final ZoneType zone = ZONE_BY_PROPERTY.get(prop);
+                        if (zone != null && propertyChanged(previous, props, prop)) {
+                            zones.add(new PlayerZoneUpdate(player, zone));
+                        }
+                    }
+                }
+                case DeltaPacket.TYPE_CARD_VIEW -> {
+                    final CardView card = tracker.getObj(TrackableTypes.CardViewType, objectId);
+                    if (card != null) {
+                        cards.add(card);
+                    }
+                }
+                case DeltaPacket.TYPE_CSV -> {
+                    // A changed identity CSV (type line, mana cost, art, P/T) repaints
+                    // its parent card; the CSV object id packs cardId * 16 + state.
+                    final CardView card = tracker.getObj(TrackableTypes.CardViewType, objectId / 16);
+                    if (card != null) {
+                        cards.add(card);
+                    }
+                }
+                default -> {
+                    // GameView and StackItemView changes drive the match chrome
+                    // (turn/phase/stack/combat) via syncMatchChrome, not these channels.
+                }
+            }
+        }
+        if (!zones.isEmpty()) {
+            gui.updateZones(zones);
+        }
+        if (!manaPools.isEmpty()) {
+            gui.updateManaPool(manaPools);
+        }
+        if (!lives.isEmpty()) {
+            gui.updateLives(lives);
+        }
+        if (!cards.isEmpty()) {
+            gui.updateCards(cards);
+        }
+    }
+
+    /** Stores the applied line's property maps as the shadow baseline for the next comparison. */
+    private void recordAppliedProps(final DeltaPacket packet) {
+        for (final Map<Integer, Map<TrackableProperty, Object>> objects
+                : List.of(packet.getNewObjects(), packet.getObjectDeltas())) {
+            for (final Map.Entry<Integer, Map<TrackableProperty, Object>> entry : objects.entrySet()) {
+                lastAppliedProps.put(entry.getKey(), new HashMap<>(entry.getValue()));
+            }
+        }
+    }
+
+    private static Map<TrackableProperty, Object> packetProps(final DeltaPacket packet, final int deltaKey) {
+        final Map<TrackableProperty, Object> props = packet.getNewObjects().get(deltaKey);
+        return props != null ? props : packet.getObjectDeltas().get(deltaKey);
+    }
+
+    /**
+     * Subset comparison: every property the current line carries must match the
+     * baseline canonically. The baseline may legitimately carry extra keys —
+     * {@code RustStateDecoder.applyNewObjectDefaults} inflates new-object maps
+     * with empty zone collections the wire never re-sends — so baseline-only
+     * keys must not read as a change.
+     */
+    private static boolean propsEqual(final Map<TrackableProperty, Object> previous,
+                                      final Map<TrackableProperty, Object> current) {
+        if (previous == null || current == null) {
+            return previous == null && current == null;
+        }
+        for (final Map.Entry<TrackableProperty, Object> entry : current.entrySet()) {
+            if (!previous.containsKey(entry.getKey())
+                    || !canonicalProp(entry.getValue()).equals(canonicalProp(previous.get(entry.getKey())))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean propertyChanged(final Map<TrackableProperty, Object> previous,
+                                           final Map<TrackableProperty, Object> current,
+                                           final TrackableProperty prop) {
+        if (previous == null) {
+            return true;
+        }
+        if (!current.containsKey(prop)) {
+            return previous.containsKey(prop);
+        }
+        if (!previous.containsKey(prop)) {
+            return true;
+        }
+        return !canonicalProp(previous.get(prop)).equals(canonicalProp(current.get(prop)));
+    }
+
+    /**
+     * Canonical form of a decoded wire value for change comparison. The wire
+     * protocol re-decodes card type lines, mana costs, and keyword sets into
+     * fresh instances without value equality, and entity refs decode to {@code
+     * int[]}; those are reduced to stable signatures. Everything else (strings,
+     * numbers, enums, lists, maps, multisets, cached {@link ColorSet} metadata)
+     * already compares by content or instance identity.
+     */
+    private static Object canonicalProp(final Object value) {
+        if (value instanceof CardTypeView type) {
+            return "type:" + type;
+        }
+        if (value instanceof ManaCost cost) {
+            return "cost:" + cost;
+        }
+        if (value instanceof KeywordCollectionView keywords) {
+            final List<String> names = new ArrayList<>();
+            for (final KeywordView keyword : keywords) {
+                names.add(keyword.original());
+            }
+            Collections.sort(names);
+            return "keywords:" + names;
+        }
+        if (value instanceof int[] refs) {
+            return Arrays.toString(refs);
+        }
+        return value;
     }
 
     /**

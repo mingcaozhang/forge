@@ -33,6 +33,7 @@ import forge.gui.interfaces.IGuiBase;
 import forge.gui.interfaces.IGuiGame;
 import forge.item.PaperCard;
 import forge.localinstance.properties.ForgePreferences.FPref;
+import forge.player.PlayerZoneUpdate;
 import forge.trackable.TrackableProperty;
 import forge.trackable.TrackableTypes;
 import forge.trackable.Tracker;
@@ -50,12 +51,14 @@ import java.io.StringReader;
 import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 
 public class RustProtocolAdapterShould {
 
@@ -1086,6 +1089,210 @@ public class RustProtocolAdapterShould {
             final PlayerView ai = session.getTracker().getObj(TrackableTypes.PlayerViewType, 1);
             Mockito.verify(gui).updateTurn(ai);
             Mockito.verify(gui, Mockito.times(2)).updatePhase(false);
+        }
+    }
+
+    @Test
+    public void setGameViewFiresOnceAndIdenticalResnapshotDispatchesNoIncrementalUpdates() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int csvKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CSV, 10 * 16);
+        final String body = String.format(
+                "\"%d\":{\"Turn\":1,\"Phase\":\"Main1\",\"PlayerTurn\":0,\"Players\":[0,1],\"GameOver\":false},"
+                        + "\"%d\":{\"Name\":\"You\",\"Life\":40,\"Command\":[10],\"Hand\":[],\"Battlefield\":[]},"
+                        + "\"%d\":{\"Name\":\"AI\",\"Life\":40,\"Command\":[],\"Hand\":[],\"Battlefield\":[]},"
+                        + "\"%d\":{\"Owner\":0,\"Controller\":0,\"Zone\":\"Command\"},"
+                        + "\"%d\":{\"Name\":\"Grizzly Bears\",\"OracleName\":\"\",\"Type\":\"Creature Bear\",\"ManaCost\":\"1 G\"}",
+                ROOT_KEY, p0Key, p1Key, cardKey, csvKey);
+        final String input = "{\"line\":\"hello\",\"version\":2}\n"
+                + String.format("{\"line\":\"snapshot\",\"version\":2,\"sequenceNumber\":0,\"gameView\":7,\"objects\":{%s}}\n", body)
+                + String.format("{\"line\":\"snapshot\",\"version\":2,\"sequenceNumber\":1,\"gameView\":7,\"objects\":{%s}}\n", body);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.syncMatchChrome();
+
+            // The initial snapshot installs the game view exactly once and drives the
+            // four incremental channels for the newly tracked objects (SU6 replaces
+            // the old per-line setGameView re-drive that ran refreshAllViews()).
+            Mockito.verify(gui).setGameView(session.getGameView());
+            Mockito.verify(gui).updateZones(any());
+            Mockito.verify(gui).updateLives(any());
+            Mockito.verify(gui).updateManaPool(any());
+            Mockito.verify(gui).updateCards(any());
+
+            Mockito.clearInvocations(gui);
+            session.applyNextLine();
+            session.syncMatchChrome();
+
+            // A re-emitted snapshot carrying identical state must neither re-drive
+            // setGameView (which tears down every PlayArea/VHand, flashing the UI on
+            // each click) nor dispatch any incremental update.
+            Mockito.verify(gui, Mockito.never()).setGameView(any());
+            Mockito.verify(gui, Mockito.never()).updateZones(any());
+            Mockito.verify(gui, Mockito.never()).updateLives(any());
+            Mockito.verify(gui, Mockito.never()).updateManaPool(any());
+            Mockito.verify(gui, Mockito.never()).updateCards(any());
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void changedSnapshotDispatchesTargetedLifeManaZoneAndCardUpdates() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int csvKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CSV, 10 * 16);
+        final String body = String.format(
+                "\"%d\":{\"Turn\":1,\"Phase\":\"Main1\",\"PlayerTurn\":0,\"Players\":[0,1],\"GameOver\":false},"
+                        + "\"%d\":{\"Name\":\"You\",\"Life\":40,\"Command\":[10],\"Hand\":[],\"Battlefield\":[]},"
+                        + "\"%d\":{\"Name\":\"AI\",\"Life\":40,\"Command\":[],\"Hand\":[],\"Battlefield\":[]},"
+                        + "\"%d\":{\"Owner\":0,\"Controller\":0,\"Zone\":\"Command\"},"
+                        + "\"%d\":{\"Name\":\"Grizzly Bears\",\"OracleName\":\"\",\"Type\":\"Creature Bear\",\"ManaCost\":\"1 G\"}",
+                ROOT_KEY, p0Key, p1Key, cardKey, csvKey);
+        final String changed = String.format(
+                "{\"line\":\"snapshot\",\"version\":2,\"sequenceNumber\":1,\"gameView\":7,\"objects\":{"
+                        + "\"%d\":{\"Turn\":2,\"Phase\":\"DeclareAttackers\",\"PlayerTurn\":0,\"Players\":[0,1],\"GameOver\":false},"
+                        + "\"%d\":{\"Name\":\"You\",\"Life\":37,\"Mana\":{\"0\":2},\"Command\":[],\"Hand\":[],\"Battlefield\":[10]},"
+                        + "\"%d\":{\"Name\":\"AI\",\"Life\":40,\"Command\":[],\"Hand\":[],\"Battlefield\":[]},"
+                        + "\"%d\":{\"Owner\":0,\"Controller\":0,\"Zone\":\"Battlefield\",\"Tapped\":true,\"Attacking\":false},"
+                        + "\"%d\":{\"Name\":\"Grizzly Bears\",\"OracleName\":\"\",\"Type\":\"Creature Bear\",\"ManaCost\":\"1 G\"}}}",
+                ROOT_KEY, p0Key, p1Key, cardKey, csvKey);
+        final String input = "{\"line\":\"hello\",\"version\":2}\n"
+                + String.format("{\"line\":\"snapshot\",\"version\":2,\"sequenceNumber\":0,\"gameView\":7,\"objects\":{%s}}\n", body)
+                + changed + "\n";
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.syncMatchChrome();
+            final PlayerView human = session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
+            final CardView bear = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            Mockito.clearInvocations(gui);
+
+            session.applyNextLine();
+            session.syncMatchChrome();
+
+            // Life 40 -> 37 on p0 only: the details panel refreshes for that player alone.
+            final ArgumentCaptor<Iterable<PlayerView>> livesCaptor = ArgumentCaptor.forClass(Iterable.class);
+            Mockito.verify(gui).updateLives(livesCaptor.capture());
+            final List<PlayerView> lives = new ArrayList<>();
+            for (final PlayerView pv : livesCaptor.getValue()) {
+                lives.add(pv);
+            }
+            assertThat(lives).containsExactly(human);
+
+            // Mana appears on p0: only that player's mana pool repaints.
+            final ArgumentCaptor<Iterable<PlayerView>> manaCaptor = ArgumentCaptor.forClass(Iterable.class);
+            Mockito.verify(gui).updateManaPool(manaCaptor.capture());
+            final List<PlayerView> mana = new ArrayList<>();
+            for (final PlayerView pv : manaCaptor.getValue()) {
+                mana.add(pv);
+            }
+            assertThat(mana).containsExactly(human);
+
+            // Command [10] -> [] and Battlefield [] -> [10] drive exactly those two
+            // zone panels for p0; p1 and the untouched Hand zone are not dispatched.
+            final ArgumentCaptor<Iterable<PlayerZoneUpdate>> zoneCaptor = ArgumentCaptor.forClass(Iterable.class);
+            Mockito.verify(gui).updateZones(zoneCaptor.capture());
+            final List<String> zoneKeys = new ArrayList<>();
+            for (final PlayerZoneUpdate update : zoneCaptor.getValue()) {
+                for (final ZoneType zone : update.getZones()) {
+                    zoneKeys.add(update.getPlayer().getId() + ":" + zone.name());
+                }
+            }
+            assertThat(zoneKeys).containsExactlyInAnyOrder("0:Command", "0:Battlefield");
+
+            // The card moved Command -> Battlefield (Tapped true): one card repaint.
+            final ArgumentCaptor<Iterable<CardView>> cardCaptor = ArgumentCaptor.forClass(Iterable.class);
+            Mockito.verify(gui).updateCards(cardCaptor.capture());
+            final List<CardView> cards = new ArrayList<>();
+            for (final CardView cv : cardCaptor.getValue()) {
+                cards.add(cv);
+            }
+            assertThat(cards).containsExactly(bear);
+
+            Mockito.verify(gui, Mockito.never()).setGameView(any());
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void deltaLineDispatchesOnlyChangedObjectsAndZones() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int csvKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CSV, 10 * 16);
+        final String body = String.format(
+                "\"%d\":{\"Turn\":1,\"Phase\":\"Main1\",\"PlayerTurn\":0,\"Players\":[0,1],\"GameOver\":false},"
+                        + "\"%d\":{\"Name\":\"You\",\"Life\":40,\"Command\":[10],\"Hand\":[],\"Battlefield\":[]},"
+                        + "\"%d\":{\"Name\":\"AI\",\"Life\":40,\"Command\":[],\"Hand\":[],\"Battlefield\":[]},"
+                        + "\"%d\":{\"Owner\":0,\"Controller\":0,\"Zone\":\"Command\"},"
+                        + "\"%d\":{\"Name\":\"Grizzly Bears\",\"OracleName\":\"\",\"Type\":\"Creature Bear\",\"ManaCost\":\"1 G\"}",
+                ROOT_KEY, p0Key, p1Key, cardKey, csvKey);
+        final String delta = String.format(
+                "{\"line\":\"delta\",\"version\":2,\"sequenceNumber\":1,\"objectDeltas\":{"
+                        + "\"%d\":{\"Name\":\"You\",\"Life\":40,\"Command\":[],\"Hand\":[],\"Battlefield\":[10]},"
+                        + "\"%d\":{\"Owner\":0,\"Controller\":0,\"Zone\":\"Battlefield\",\"Tapped\":true}"
+                        + "},\"newObjects\":{}}",
+                p0Key, cardKey);
+        final String input = "{\"line\":\"hello\",\"version\":2}\n"
+                + String.format("{\"line\":\"snapshot\",\"version\":2,\"sequenceNumber\":0,\"gameView\":7,\"objects\":{%s}}\n", body)
+                + delta + "\n";
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.syncMatchChrome();
+            final CardView bear = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            Mockito.clearInvocations(gui);
+
+            session.applyNextLine();
+            session.syncMatchChrome();
+
+            // Only p0's Command/Battlefield collections changed: two zone panels,
+            // no lives or mana updates (Life 40 and no Mana on either line), and no
+            // chrome re-drive (the delta carries no root GameView change).
+            final ArgumentCaptor<Iterable<PlayerZoneUpdate>> zoneCaptor = ArgumentCaptor.forClass(Iterable.class);
+            Mockito.verify(gui).updateZones(zoneCaptor.capture());
+            final List<String> zoneKeys = new ArrayList<>();
+            for (final PlayerZoneUpdate update : zoneCaptor.getValue()) {
+                for (final ZoneType zone : update.getZones()) {
+                    zoneKeys.add(update.getPlayer().getId() + ":" + zone.name());
+                }
+            }
+            assertThat(zoneKeys).containsExactlyInAnyOrder("0:Command", "0:Battlefield");
+
+            final ArgumentCaptor<Iterable<CardView>> cardCaptor = ArgumentCaptor.forClass(Iterable.class);
+            Mockito.verify(gui).updateCards(cardCaptor.capture());
+            final List<CardView> cards = new ArrayList<>();
+            for (final CardView cv : cardCaptor.getValue()) {
+                cards.add(cv);
+            }
+            assertThat(cards).containsExactly(bear);
+
+            Mockito.verify(gui, Mockito.never()).updateLives(any());
+            Mockito.verify(gui, Mockito.never()).updateManaPool(any());
+            Mockito.verify(gui, Mockito.never()).updateTurn(any());
+            Mockito.verify(gui, Mockito.never()).updatePhase(anyBoolean());
+            Mockito.verify(gui, Mockito.never()).setGameView(any());
         }
     }
 
