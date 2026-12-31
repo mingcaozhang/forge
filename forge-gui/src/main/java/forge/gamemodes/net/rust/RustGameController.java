@@ -40,6 +40,7 @@ public final class RustGameController implements IGameController {
     private volatile boolean undoOnCancelArmed;
     private volatile boolean attackStagingArmed;
     private volatile java.util.Set<Integer> stagedAttackCardIds = java.util.Set.of();
+    private volatile boolean blockStagingArmed;
     private volatile boolean payManaMode;
 
     public RustGameController(final RustClient client) {
@@ -127,6 +128,24 @@ public final class RustGameController implements IGameController {
     }
 
     /**
+     * Arms the declare-blockers staging route: while armed, {@link
+     * #selectCard} and {@link #selectPlayer} dispatch through {@link
+     * #sendControlAction} so blocker clicks never clear the prompt UI for a
+     * frame — the server re-emits the BLOCK prompt with the updated CombatView
+     * (staged/planned blockers feed the session's "Call Back" button), and a
+     * cleared-then-repopulated prompt would flicker. The session arms this
+     * while the BLOCK prompt shows and clears it with any other prompt.
+     */
+    void armBlockStaging() {
+        this.blockStagingArmed = true;
+    }
+
+    /** Disarms the declare-blockers staging route (any other prompt or torn-down prompt UI). */
+    void clearBlockStaging() {
+        this.blockStagingArmed = false;
+    }
+
+    /**
      * Whether an ATTACK-prompt click stages this card in the mirror: only the
      * human's own battlefield creatures toggle as attackers. The Rust server
      * also lists opponent planeswalkers in the ATTACK prompt's cardCandidates
@@ -194,10 +213,17 @@ public final class RustGameController implements IGameController {
         if (playerView == null || (allowed != null && !allowed.contains(playerView.getId()))) {
             return;
         }
-        sendAction(objectAction("SelectPlayer", fields(
+        final JsonElement selectPlayer = objectAction("SelectPlayer", fields(
                 new String[]{"player"},
                 new JsonElement[]{new JsonPrimitive(playerView.getId())}
-        )));
+        ));
+        if (payManaMode || attackStagingArmed || blockStagingArmed) {
+            // Defender clicks during ATTACK staging re-emit the prompt via a
+            // snapshot, so keep the prompt UI up (see selectCard).
+            sendControlAction(selectPlayer);
+        } else {
+            sendAction(selectPlayer);
+        }
     }
 
     @Override
@@ -244,10 +270,12 @@ public final class RustGameController implements IGameController {
                 new String[]{"card", "otherCards"},
                 new JsonElement[]{new JsonPrimitive(cardView.getId()), otherCards}
         ));
-        if (payManaMode) {
+        if (payManaMode || attackStagingArmed || blockStagingArmed) {
             // Tapping a mana source re-emits the PAY_MANA prompt via a
-            // snapshot, so keep the payment prompt up instead of clearing it
-            // (native InputPayMana keeps the prompt through each tap).
+            // snapshot, and ATTACK/BLOCK staging clicks re-emit the prompt
+            // with the updated CombatView, so keep the prompt UI up instead of
+            // clearing it for a frame (native InputPayMana/InputAttack/
+            // InputBlock keep the prompt through each click).
             sendControlAction(selectCard);
         } else {
             sendAction(selectCard);

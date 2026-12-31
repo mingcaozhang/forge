@@ -841,6 +841,144 @@ public class RustProtocolAdapterShould {
     }
 
     @Test
+    public void blockStagingKeepsPromptUpAndCallBackTracksStagedBlockers() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final int attackerKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 11);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"DeclareBlockers","PlayerTurn":1,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[],"bandDefenderRefs":[],"bandBlockerIds":[],"bandPlannedBlockerIds":[]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[11]},"%d":{"Name":"Grizzly Bears","Owner":0,"Controller":0,"Zone":"Battlefield"},"%d":{"Name":"Elvish Warrior","Owner":1,"Controller":1,"Zone":"Battlefield","Attacking":true}},"prompt":{"kind":"BLOCK","playerId":0,"message":"Declare blockers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"delta","version":2,"sequenceNumber":1,"objectDeltas":{"%d":{"CombatView":{"bandAttackerIds":[[11]],"bandDefenderRefs":[[1,0]],"bandBlockerIds":[null],"bandPlannedBlockerIds":[[10]]}}}}
+                {"line":"snapshot","version":2,"sequenceNumber":2,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"DeclareBlockers","PlayerTurn":1,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[[11]],"bandDefenderRefs":[[1,0]],"bandBlockerIds":[null],"bandPlannedBlockerIds":[[10]]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[11]},"%d":{"Name":"Grizzly Bears","Owner":0,"Controller":0,"Zone":"Battlefield"},"%d":{"Name":"Elvish Warrior","Owner":1,"Controller":1,"Zone":"Battlefield","Attacking":true}},"prompt":{"kind":"BLOCK","playerId":0,"message":"Declare blockers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, attackerKey, ROOT_KEY, ROOT_KEY, p0Key, p1Key, cardKey, attackerKey);
+
+        final StringWriter output = new StringWriter();
+        final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final int[] hookCalls = {0};
+            controller.setOnActionSent(() -> hookCalls[0]++);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            output.getBuffer().setLength(0); // drop the hello/start handshake lines
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.surfacePrompt();
+            final PlayerView human = session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
+            // Native InputBlock parity: with nothing staged, Cancel stays disabled.
+            Mockito.verify(gui).updateButtons(human, true, false, true);
+
+            // Blocker clicks during BLOCK route through sendControlAction, so
+            // the prompt UI is never cleared for even a frame.
+            final CardView blocker = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            assertThat(controller.selectCard(blocker, null, null)).isTrue();
+            assertThat(actionObject(output).get("card").getAsInt()).isEqualTo(10);
+            assertThat(hookCalls[0]).isZero();
+
+            // The server re-emits the BLOCK prompt with the planned blocker in
+            // the live CombatView: the second button becomes a functional
+            // "Call Back" that recalls every staged blocker.
+            session.applyNextLine();
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Call Back", true, true, true);
+
+            controller.selectButtonCancel();
+            assertThat(actionLine(output)).isEqualTo("Cancel");
+        }
+    }
+
+    @Test
+    public void attackStagingRoutesSelectPlayerThroughControlAction() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"DeclareAttackers","PlayerTurn":0,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[],"bandDefenderRefs":[],"bandBlockerIds":[],"bandPlannedBlockerIds":[]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Grizzly Bears","Owner":0,"Controller":0,"Zone":"Battlefield"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"playerCandidates":[1],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"MAIN1","PlayerTurn":0,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]}},"prompt":{"kind":"SELECT_PLAYER","playerId":0,"message":"Lightning Bolt - select a player","playerCandidates":[1],"minCount":1,"maxCount":1,"optional":false}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, ROOT_KEY, p0Key, p1Key);
+
+        final StringWriter output = new StringWriter();
+        final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final int[] hookCalls = {0};
+            controller.setOnActionSent(() -> hookCalls[0]++);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            output.getBuffer().setLength(0); // drop the hello/start handshake lines
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.surfacePrompt();
+            final PlayerView ai = session.getTracker().getObj(TrackableTypes.PlayerViewType, 1);
+
+            // While ATTACK staging is armed, a defender click routes through
+            // sendControlAction: the SelectPlayer goes out but the
+            // prompt-clearing hook never fires, so the prompt UI stays up.
+            controller.selectPlayer(ai, null);
+            assertThat(actionObject(output).get("player").getAsInt()).isEqualTo(1);
+            assertThat(hookCalls[0]).isZero();
+
+            // Once the ATTACK prompt is gone, the staging route is released:
+            // a normal target click fires the hook again.
+            output.getBuffer().setLength(0);
+            session.applyNextLine();
+            session.surfacePrompt();
+            controller.selectPlayer(ai, null);
+            assertThat(actionObject(output).get("player").getAsInt()).isEqualTo(1);
+            assertThat(hookCalls[0]).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void combatDeltaUpdatesCombatantCardPanelsThroughChrome() throws IOException {
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 10);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"DeclareAttackers","PlayerTurn":0,"Players":[0,1],"GameOver":false,"CombatView":{"bandAttackerIds":[],"bandDefenderRefs":[],"bandBlockerIds":[],"bandPlannedBlockerIds":[]}},"%d":{"Name":"You","Life":40,"Hand":[],"Battlefield":[10]},"%d":{"Name":"AI","Life":40,"Hand":[],"Battlefield":[]},"%d":{"Name":"Grizzly Bears","Owner":0,"Controller":0,"Zone":"Battlefield"}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[10],"minCount":0,"maxCount":1,"optional":true}}
+                {"line":"delta","version":2,"sequenceNumber":1,"objectDeltas":{"%d":{"CombatView":{"bandAttackerIds":[[10]],"bandDefenderRefs":[[1,1]],"bandBlockerIds":[null],"bandPlannedBlockerIds":[null]}}}}
+                """, ROOT_KEY, p0Key, p1Key, cardKey, ROOT_KEY);
+
+        final StringWriter output = new StringWriter();
+        final ProtocolGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final RustGameController controller = new RustGameController(client);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.notifyViewOpened();
+            session.syncMatchChrome();
+            final CardView bear = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            Mockito.clearInvocations(gui);
+
+            // The combat delta changes the root CombatView bands only: chrome
+            // repaints the combat arcs and refreshes the attacker's card panel
+            // immediately (red attack arrow + staged state), without waiting
+            // for a re-emitted snapshot. The defender is a PlayerView, so only
+            // the bear card repaints.
+            session.applyNextLine();
+            session.syncMatchChrome();
+
+            Mockito.verify(gui).showCombat();
+            final ArgumentCaptor<Iterable<CardView>> cardCaptor = ArgumentCaptor.forClass(Iterable.class);
+            Mockito.verify(gui).updateCards(cardCaptor.capture());
+            final List<CardView> cards = new ArrayList<>();
+            for (final CardView cv : cardCaptor.getValue()) {
+                cards.add(cv);
+            }
+            assertThat(cards).containsExactly(bear);
+        }
+    }
+
+    @Test
     public void selectCardWithOffTabletopCandidatesOpensModalPickerAndSendsSelectCard() throws IOException {
         final String input = """
                 {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Search your library","cardCandidates":[10,11],"minCount":1,"maxCount":2,"optional":false}}
@@ -1479,7 +1617,7 @@ public class RustProtocolAdapterShould {
     public void payManaPromptMakesSourcesClickableAndKeepsPaymentPromptAcrossTaps() throws IOException {
         final String input = """
                 {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false},"134217728":{"Name":"You","Life":40},"134217729":{"Name":"AI","Life":40}},"prompt":{"kind":"PAY_MANA","playerId":0,"message":"Pay {2}{G} for Grizzly Bears","cardCandidates":[10,11],"minCount":0,"maxCount":1,"optional":false}}
-                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"DeclareAttackers","GameOver":false}},"prompt":{"kind":"ATTACK","playerId":0,"message":"Declare attackers","cardCandidates":[12],"minCount":0,"maxCount":5,"optional":true}}
+                {"line":"snapshot","version":2,"sequenceNumber":1,"gameView":7,"objects":{"805306375":{"Turn":1,"Phase":"MAIN1","GameOver":false}},"prompt":{"kind":"SELECT_CARD","playerId":0,"message":"Choose a card","cardCandidates":[12],"minCount":1,"maxCount":1,"optional":false}}
                 """;
         final StringWriter output = new StringWriter();
         final IGuiGame gui = Mockito.mock(IGuiGame.class);
@@ -1498,6 +1636,7 @@ public class RustProtocolAdapterShould {
             final CardView forest = new CardView(10, session.getTracker());
             final CardView mountain = new CardView(11, session.getTracker());
             final CardView bear = new CardView(12, session.getTracker());
+            bear.set(TrackableProperty.Zone, ZoneType.Battlefield);
             session.getTracker().putObj(TrackableTypes.PlayerViewType, 0, human);
             session.getTracker().putObj(TrackableTypes.CardViewType, 10, forest);
             session.getTracker().putObj(TrackableTypes.CardViewType, 11, mountain);

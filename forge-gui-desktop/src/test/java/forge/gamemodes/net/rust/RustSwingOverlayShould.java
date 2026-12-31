@@ -228,6 +228,67 @@ public class RustSwingOverlayShould {
         }
     }
 
+    /** (4c) SU8 — a BLOCK prompt keeps Cancel disabled while nothing is staged
+     * (native InputBlock parity); once the re-emitted prompt carries a planned
+     * blocker in the decoded CombatView the second button becomes a functional
+     * "Call Back", and blocker clicks never clear the prompt UI for a frame. */
+    @Test(timeOut = 300_000)
+    public void blockPromptCallBackTracksStagedBlockers() throws Exception {
+        final String emptyBands = "\"CombatView\":{\"bandAttackerIds\":[],\"bandDefenderRefs\":[],"
+                + "\"bandBlockerIds\":[],\"bandPlannedBlockerIds\":[]}";
+        final String stagedBands = "\"CombatView\":{\"bandAttackerIds\":[[11]],\"bandDefenderRefs\":[[1,0]],"
+                + "\"bandBlockerIds\":[null],\"bandPlannedBlockerIds\":[[10]]}";
+        final String blockPrompt = "\"prompt\":{\"kind\":\"BLOCK\",\"playerId\":0,"
+                + "\"message\":\"Declare blockers\",\"cardCandidates\":[10],\"minCount\":0,"
+                + "\"maxCount\":1,\"optional\":true}";
+        final String input = "{\"line\":\"hello\",\"version\":2}\n"
+                + "{\"line\":\"snapshot\",\"version\":2,\"sequenceNumber\":0,\"gameView\":7,\"objects\":{"
+                + "\"805306375\":{\"Turn\":1,\"Phase\":\"DeclareBlockers\",\"PlayerTurn\":1,\"GameOver\":false," + emptyBands + "},"
+                + "\"268435456\":{\"Name\":\"You\",\"Life\":20,\"Opponents\":[1],\"Battlefield\":[10]},"
+                + "\"268435457\":{\"Name\":\"AI\",\"Life\":20,\"Opponents\":[0],\"Battlefield\":[11]},"
+                + "\"10\":{\"Name\":\"Blocker\",\"Owner\":0,\"Controller\":0,\"Zone\":\"Battlefield\"},"
+                + "\"11\":{\"Name\":\"Enemy\",\"Owner\":1,\"Controller\":1,\"Zone\":\"Battlefield\",\"Attacking\":true}},"
+                + blockPrompt + "}\n"
+                + "{\"line\":\"delta\",\"version\":2,\"sequenceNumber\":1,\"objectDeltas\":{"
+                + "\"805306375\":{" + stagedBands + "}}}\n"
+                + "{\"line\":\"snapshot\",\"version\":2,\"sequenceNumber\":2,\"gameView\":7,\"objects\":{"
+                + "\"805306375\":{\"Turn\":1,\"Phase\":\"DeclareBlockers\",\"PlayerTurn\":1,\"GameOver\":false," + stagedBands + "},"
+                + "\"268435456\":{\"Name\":\"You\",\"Life\":20,\"Opponents\":[1],\"Battlefield\":[10]},"
+                + "\"268435457\":{\"Name\":\"AI\",\"Life\":20,\"Opponents\":[0],\"Battlefield\":[11]},"
+                + "\"10\":{\"Name\":\"Blocker\",\"Owner\":0,\"Controller\":0,\"Zone\":\"Battlefield\"},"
+                + "\"11\":{\"Name\":\"Enemy\",\"Owner\":1,\"Controller\":1,\"Zone\":\"Battlefield\",\"Attacking\":true}},"
+                + blockPrompt + "}";
+        final IGuiGame gui = Mockito.spy(new ProtocolGuiGame(noOpRemote()));
+        try (RustClient client = new RustClient(new StringReader(input), new StringWriter())) {
+            final RustGameController controller = new RustGameController(client);
+            final int[] hookCalls = {0};
+            controller.setOnActionSent(() -> hookCalls[0]++);
+            final RustGameSession session = new RustGameSession(client, gui, controller);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+            session.surfacePrompt();
+            final PlayerView human = session.getTracker().getObj(TrackableTypes.PlayerViewType, 0);
+            assertNotNull(human, "expected the human player to be decoded");
+            // Nothing staged yet: native InputBlock keeps Cancel disabled.
+            Mockito.verify(gui).updateButtons(human, true, false, true);
+
+            // The blocker click routes through sendControlAction: it goes out
+            // as a SelectCard but the prompt-clearing hook never fires.
+            final CardView blocker = session.getTracker().getObj(TrackableTypes.CardViewType, 10);
+            assertNotNull(blocker, "expected blocker card 10");
+            assertEquals(true, controller.selectCard(blocker, null, null));
+            assertEquals(0, hookCalls[0]);
+
+            // The re-emitted BLOCK prompt carries the planned blocker in the
+            // decoded CombatView: the second button becomes "Call Back".
+            session.applyNextLine();
+            session.applyNextLine();
+            session.surfacePrompt();
+            Mockito.verify(gui).updateButtons(human, "OK", "Call Back", true, true, true);
+        }
+    }
+
     /** (5) A card attached to an opponent's permanent builds a friend arc back to its host. */
     @Test(timeOut = 300_000)
     public void attachmentBuildsFriendArc() throws Exception {

@@ -41,6 +41,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -221,6 +222,14 @@ public final class RustGameSession implements AutoCloseable {
         if (combatSignature != null && !combatSignature.equals(lastCombatSignature)) {
             lastCombatSignature = combatSignature;
             gui.showCombat();
+            // Repaint the combatant card panels (Blocking defend shields and
+            // TargetingOverlay red-attack/green-block arrows) so a click's
+            // result renders immediately instead of waiting for the next
+            // full refresh.
+            final List<CardView> combatCards = combatCards(gameView.getCombat());
+            if (!combatCards.isEmpty()) {
+                gui.updateCards(combatCards);
+            }
         }
     }
 
@@ -256,6 +265,61 @@ public final class RustGameSession implements AutoCloseable {
         cards.forEach(card -> ids.add(card.getId()));
         ids.sort(Integer::compare);
         return ids.toString();
+    }
+
+    /**
+     * The combatant card panels: attackers, their card defenders, committed
+     * blockers, and planned blockers (deduped by instance) so a CombatView
+     * change repaints Blocking shields and TargetingOverlay arrows.
+     */
+    private static List<CardView> combatCards(final CombatView combat) {
+        final List<CardView> cards = new ArrayList<>();
+        if (combat == null) {
+            return cards;
+        }
+        final Set<CardView> seen = new HashSet<>();
+        for (final CardView attacker : combat.getAttackers()) {
+            addCombatCard(cards, seen, attacker);
+            final GameEntityView defender = combat.getDefender(attacker);
+            if (defender instanceof CardView defenderCard) {
+                addCombatCard(cards, seen, defenderCard);
+            }
+            addCombatCards(cards, seen, combat.getBlockers(attacker));
+            addCombatCards(cards, seen, combat.getPlannedBlockers(attacker));
+        }
+        return cards;
+    }
+
+    private static void addCombatCards(final List<CardView> cards, final Set<CardView> seen, final Iterable<CardView> candidates) {
+        if (candidates == null) {
+            return;
+        }
+        for (final CardView card : candidates) {
+            addCombatCard(cards, seen, card);
+        }
+    }
+
+    private static void addCombatCard(final List<CardView> cards, final Set<CardView> seen, final CardView card) {
+        if (card != null && seen.add(card)) {
+            cards.add(card);
+        }
+    }
+
+    /** Whether the decoded combat already carries committed or planned blockers (a "Call Back" is meaningful). */
+    private static boolean hasStagedOrPlannedBlockers(final CombatView combat) {
+        if (combat == null) {
+            return false;
+        }
+        for (final CardView attacker : combat.getAttackers()) {
+            if (hasAnyCard(combat.getBlockers(attacker)) || hasAnyCard(combat.getPlannedBlockers(attacker))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAnyCard(final Iterable<CardView> cards) {
+        return cards != null && cards.iterator().hasNext();
     }
 
     public GameView getGameView() {
@@ -556,6 +620,7 @@ public final class RustGameSession implements AutoCloseable {
         if (prompt == null) {
             if (controller != null) {
                 controller.clearAttackStaging();
+                controller.clearBlockStaging();
             }
             clearPromptUi();
             return;
@@ -563,6 +628,7 @@ public final class RustGameSession implements AutoCloseable {
         if (prompt.get("playerId").getAsInt() != HUMAN_SEAT) {
             if (controller != null) {
                 controller.clearAttackStaging();
+                controller.clearBlockStaging();
             }
             clearPromptUi();
             return;
@@ -580,6 +646,14 @@ public final class RustGameSession implements AutoCloseable {
                 controller.armAttackStaging();
             } else {
                 controller.clearAttackStaging();
+            }
+            if ("BLOCK".equals(kind)) {
+                // Arm the declare-blockers staging route so blocker clicks
+                // never clear the prompt UI for a frame; the "Call Back"
+                // button tracks the server's CombatView, not a client mirror.
+                controller.armBlockStaging();
+            } else {
+                controller.clearBlockStaging();
             }
             if ("PAY_MANA".equals(kind)) {
                 // Arm PayMana mode so source taps and floating-mana clicks
@@ -644,11 +718,18 @@ public final class RustGameSession implements AutoCloseable {
                             : localizer.getMessage("lblAlphaStrike");
                     gui.updateButtons(human, localizer.getMessage("lblOK"), secondButton, true, true, true);
                 } else if ("BLOCK".equals(kind)) {
-                    // Native InputBlock.showMessage: OK enabled, Cancel disabled,
-                    // focus OK (lblOK/lblCancel). Staged blockers are recalled by
-                    // re-clicking them; the session treats a Cancel here as a
-                    // stray re-emit, so the button stays disabled like native.
-                    gui.updateButtons(human, true, false, true);
+                    // Native InputBlock.showMessage keeps Cancel disabled, but
+                    // the Rust server's Cancel recalls every staged blocker, so
+                    // surface it as a functional "Call Back" (lblCallBack)
+                    // whenever the decoded CombatView already carries committed
+                    // or planned blockers; with nothing staged the button stays
+                    // disabled like native. Blockers are otherwise recalled by
+                    // re-clicking them.
+                    if (hasStagedOrPlannedBlockers(gameView != null ? gameView.getCombat() : null)) {
+                        gui.updateButtons(human, localizer.getMessage("lblOK"), localizer.getMessage("lblCallBack"), true, true, true);
+                    } else {
+                        gui.updateButtons(human, true, false, true);
+                    }
                 } else if (optional && minCount == 0) {
                     // Optional pass-priority "you may act" prompt: native
                     // InputPassPriority.showNormalPrompt shows "Undo (n)" while
