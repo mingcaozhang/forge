@@ -4,6 +4,10 @@ import com.google.common.collect.Multiset;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import forge.CardStorageReader;
+import forge.StaticData;
+import forge.card.CardEdition;
+import forge.card.CardType;
 import forge.game.GameLogEntry;
 import forge.game.GameLogEntryType;
 import forge.game.GameView;
@@ -27,6 +31,7 @@ import forge.gamemodes.match.Selection;
 import forge.gui.GuiBase;
 import forge.gui.interfaces.IGuiBase;
 import forge.gui.interfaces.IGuiGame;
+import forge.item.PaperCard;
 import forge.localinstance.properties.ForgePreferences.FPref;
 import forge.trackable.TrackableProperty;
 import forge.trackable.TrackableTypes;
@@ -92,6 +97,43 @@ public class RustProtocolAdapterShould {
             }
         }
         return null;
+    }
+
+    private static StaticData cardDb;
+
+    /** Builds (once per JVM) a lazily-loaded card DB from the real forge-gui res data. */
+    private static synchronized StaticData initCardDb() {
+        if (cardDb != null) {
+            return cardDb;
+        }
+        final Path resDir = findResDirectory();
+        cardDb = new StaticData(
+                new CardStorageReader(resDir.resolve("cardsfolder").toString(), null, true),
+                new CardStorageReader(resDir.resolve("tokenscripts").toString(), null, false),
+                null,
+                null,
+                resDir.resolve("editions").toString(),
+                resDir.resolve("custom/editions").toString(),
+                resDir.resolve("blockdata").toString(),
+                "",
+                "Latest Art All Editions",
+                true,
+                false,
+                false,
+                false);
+        return cardDb;
+    }
+
+    private static Path findResDirectory() {
+        for (Path path : List.of(
+                Path.of("res"),
+                Path.of("../forge-gui/res"),
+                Path.of("../../forge-gui/res"))) {
+            if (Files.isDirectory(path.resolve("cardsfolder"))) {
+                return path;
+            }
+        }
+        throw new IllegalStateException("forge-gui res directory with cardsfolder not found");
     }
 
     @Test
@@ -1044,6 +1086,82 @@ public class RustProtocolAdapterShould {
             final PlayerView ai = session.getTracker().getObj(TrackableTypes.PlayerViewType, 1);
             Mockito.verify(gui).updateTurn(ai);
             Mockito.verify(gui, Mockito.times(2)).updatePhase(false);
+        }
+    }
+
+    @Test
+    public void paperPrintingsPreferredOverArenaAnthologyArt() {
+        initCardDb();
+        // Both cards are reprinted in Arena Anthology 3 (Type=Online); the bridge
+        // must derive art/rules metadata from a paper printing instead (SU5).
+        for (final String cardName : List.of("Broadside Bombardiers", "Flickerwisp")) {
+            final PaperCard printing = RustGameSession.selectPaperFirstPrinting(cardName);
+            assertThat(printing).as("paper printing for %s", cardName).isNotNull();
+            assertThat(printing.getEdition()).as("AA3 printing for %s", cardName).isNotEqualTo("AA3");
+            final CardEdition edition = StaticData.instance().getCardEdition(printing.getEdition());
+            assertThat(edition).as("edition %s for %s", printing.getEdition(), cardName).isNotNull();
+            assertThat(edition.getType()).as("edition type for %s", cardName)
+                    .isNotEqualTo(CardEdition.Type.ONLINE);
+        }
+    }
+
+    @Test
+    public void arenaOnlyCardFallsBackToOnlinePrinting() {
+        initCardDb();
+        // Housemeld exists only in Alchemy: Duskmourn (Type=Online) — the online
+        // printing is the only legitimate fallback when no paper printing exists.
+        final PaperCard housemeld = RustGameSession.selectPaperFirstPrinting("Housemeld");
+        assertThat(housemeld).isNotNull();
+        final CardEdition edition = StaticData.instance().getCardEdition(housemeld.getEdition());
+        assertThat(edition).isNotNull();
+        assertThat(edition.getType()).isEqualTo(CardEdition.Type.ONLINE);
+    }
+
+    @Test
+    public void tokenCardKeepsOwnIdentityAndIsNotEnrichedFromPaperDb() throws IOException {
+        initCardDb();
+        final int p0Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 0);
+        final int p1Key = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_PLAYER_VIEW, 1);
+        final int tokenKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 12);
+        final int tokenCsvKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CSV, 12 * 16);
+        final int controlKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, 11);
+        final int controlCsvKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CSV, 11 * 16);
+        final String input = String.format("""
+                {"line":"hello","version":2}
+                {"line":"snapshot","version":2,"sequenceNumber":0,"gameView":7,"objects":{"%d":{"Turn":1,"Phase":"Main1","PlayerTurn":0,"Players":[0,1],"GameOver":false},"%d":{"Name":"You","Life":40,"Command":[],"Hand":[],"Battlefield":[]},"%d":{"Name":"AI","Life":40,"Command":[],"Hand":[],"Battlefield":[]},"%d":{"Owner":0,"Controller":0,"Zone":"Battlefield","Token":true},"%d":{"Name":"Grizzly Bears","OracleName":"","ImageKey":"card"},"%d":{"Owner":0,"Controller":0,"Zone":"Battlefield"},"%d":{"Name":"Grizzly Bears","OracleName":"","ImageKey":"card"}}}
+                """, ROOT_KEY, p0Key, p1Key, tokenKey, tokenCsvKey, controlKey, controlCsvKey);
+
+        final StringWriter output = new StringWriter();
+        try (RustClient client = new RustClient(new StringReader(input), output)) {
+            final ProtocolGuiGame gui = new ProtocolGuiGame(noOpRemote());
+            final RustGameSession session = new RustGameSession(client, gui);
+
+            session.startMatch(1L, "d0", "d1", "Alice", "Bob");
+            session.applyNextLine();
+
+            final CardView token = session.getTracker().getObj(TrackableTypes.CardViewType, 12);
+            final CardView control = session.getTracker().getObj(TrackableTypes.CardViewType, 11);
+            assertThat(token).isNotNull();
+            assertThat(control).isNotNull();
+            assertThat(token.isToken()).isTrue();
+
+            // Name mirroring onto the CardView and OracleName filling still run
+            // for tokens — only the paper-DB lookup is skipped (CR 110.5).
+            assertThat(token.getName()).isEqualTo("Grizzly Bears");
+            assertThat(token.getCurrentState().getOracleName()).isEqualTo("Grizzly Bears");
+
+            // The token keeps its own minimal identity: no Arena/paper art key,
+            // no backfilled Type/ManaCost from the same-named real card.
+            assertThat(token.getCurrentState().getTrackableImageKey()).isEqualTo("card");
+            assertThat(token.getCurrentState().getType()).isSameAs(CardType.EMPTY);
+            assertThat(token.getCurrentState().getManaCost().getCMC()).isZero();
+            assertThat(token.getCurrentState().getOracleText()).isEmpty();
+
+            // Control: the same name on a non-token gets the real art + rules metadata.
+            assertThat(control.isToken()).isFalse();
+            assertThat(control.getCurrentState().getTrackableImageKey()).isNotEqualTo("card");
+            assertThat(control.getCurrentState().getType().isCreature()).isTrue();
+            assertThat(control.getCurrentState().getManaCost().getCMC()).isEqualTo(2);
         }
     }
 

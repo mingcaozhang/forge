@@ -3,6 +3,7 @@ package forge.gamemodes.net.rust;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import forge.StaticData;
+import forge.card.CardEdition;
 import forge.card.CardRules;
 import forge.card.CardTypeView;
 import forge.card.ColorSet;
@@ -32,8 +33,10 @@ import forge.util.Localizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class RustGameSession implements AutoCloseable {
@@ -54,6 +57,18 @@ public final class RustGameSession implements AutoCloseable {
             "Baseline Bear", "Grizzly Bears"
     );
     private static final Map<String, CardMeta> REAL_CARD_META_CACHE = new ConcurrentHashMap<>();
+
+    /**
+     * Paper set types preferred for bridge art when several paper printings exist
+     * (SU5): regular sets first, then anything else paper, then promo-ish prints
+     * last. {@code ONLINE} sets are excluded from this ranking entirely and only
+     * used as a fallback for truly Arena-only cards.
+     */
+    private static final Set<CardEdition.Type> PREFERRED_PAPER_TYPES = Set.of(
+            CardEdition.Type.EXPANSION, CardEdition.Type.CORE, CardEdition.Type.COMMANDER,
+            CardEdition.Type.DRAFT, CardEdition.Type.REPRINT);
+    private static final Set<CardEdition.Type> AVOIDED_PAPER_TYPES = Set.of(
+            CardEdition.Type.PROMO, CardEdition.Type.COLLECTOR_EDITION, CardEdition.Type.FUNNY);
 
     private record CardMeta(String imageKey, CardTypeView type, ManaCost manaCost, ColorSet colors, String oracleText) {
     }
@@ -778,6 +793,11 @@ public final class RustGameSession implements AutoCloseable {
      *   <li>Mirrors a player's initial {@code Command} zone into {@code Commander} when
      *       unset so player avatars display the commander's artwork.</li>
      * </ul>
+     *
+     * <p>Tokens ({@code Token=true} on the {@code CardView} or its CSV, CR 110.5)
+     * keep their own art, mana cost, and oracle text: the paper-card DB is never
+     * consulted for them, so a token whose name collides with a real card cannot
+     * inherit that card's identity.</p>
      */
     private void applyRealCardIdentity(final DeltaPacket packet) {
         final Map<Integer, Map<TrackableProperty, Object>> newObjs = packet.getNewObjects();
@@ -800,10 +820,33 @@ public final class RustGameSession implements AutoCloseable {
                 if (!(name instanceof String cardName) || cardName.isEmpty()) {
                     continue;
                 }
+
+                Map<TrackableProperty, Object> parentCardProps = null;
+                if (objectType == DeltaPacket.TYPE_CSV) {
+                    final int cardId = DeltaPacket.getIdFromDeltaKey(deltaKey) / 16;
+                    final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, cardId);
+                    parentCardProps = newObjs.get(cardKey);
+                    if (parentCardProps == null) {
+                        parentCardProps = deltaObjs.get(cardKey);
+                    }
+                    if (parentCardProps != null) {
+                        parentCardProps.putIfAbsent(TrackableProperty.Name, cardName);
+                    }
+                }
+
                 final String realName = RIG_TO_REAL_CARD.getOrDefault(cardName, cardName);
                 final Object oracle = props.get(TrackableProperty.OracleName);
                 if (!(oracle instanceof String s) || s.isEmpty()) {
                     props.put(TrackableProperty.OracleName, realName);
+                }
+
+                // Token guard (CR 110.5): tokens keep their own art, mana cost,
+                // and oracle text — the paper-card DB is never consulted for a
+                // token, even when its name collides with a real card. The flag
+                // rides on the parent CardView (forge-rs view_props.rs) or,
+                // defensively, on the CSV object itself.
+                if (isToken(props) || (parentCardProps != null && isToken(parentCardProps))) {
+                    continue;
                 }
 
                 final CardMeta meta = realCardMeta(realName);
@@ -826,20 +869,13 @@ public final class RustGameSession implements AutoCloseable {
                         props.putIfAbsent(TrackableProperty.OracleText, meta.oracleText());
                     }
                 }
-
-                if (objectType == DeltaPacket.TYPE_CSV) {
-                    final int cardId = DeltaPacket.getIdFromDeltaKey(deltaKey) / 16;
-                    final int cardKey = DeltaPacket.makeDeltaKey(DeltaPacket.TYPE_CARD_VIEW, cardId);
-                    Map<TrackableProperty, Object> cardProps = newObjs.get(cardKey);
-                    if (cardProps == null) {
-                        cardProps = deltaObjs.get(cardKey);
-                    }
-                    if (cardProps != null) {
-                        cardProps.putIfAbsent(TrackableProperty.Name, cardName);
-                    }
-                }
             }
         }
+    }
+
+    /** True when the decoded props carry the wire {@code Token=true} flag (CR 110.5). */
+    private static boolean isToken(final Map<TrackableProperty, Object> props) {
+        return Boolean.TRUE.equals(props.get(TrackableProperty.Token));
     }
 
     private void mirrorInitialCommander(final int playerId, final Map<TrackableProperty, Object> props) {
@@ -863,7 +899,7 @@ public final class RustGameSession implements AutoCloseable {
             return cached;
         }
         try {
-            final PaperCard pc = StaticData.instance().getOrLoadCard(realName, null, 0, false);
+            final PaperCard pc = selectPaperFirstPrinting(realName);
             if (pc == null) {
                 return null;
             }
@@ -883,6 +919,62 @@ public final class RustGameSession implements AutoCloseable {
         } catch (RuntimeException e) {
             return null;
         }
+    }
+
+    /**
+     * Picks the printing {@link #realCardMeta} should derive art/rules metadata
+     * from (SU5). The plain {@code getOrLoadCard(name, null, 0, false)} lookup
+     * defers to the global art preference ("Latest Art All Editions"), which
+     * resolves cards reprinted in {@code Arena Anthology 3} to the Arena
+     * printing — Arena art and the Arena card frame must never leak into the
+     * bridge unless the card truly has no paper printing.
+     *
+     * <p>Ranking: non-{@code ONLINE} printings only, best type rank first
+     * ({@link #PREFERRED_PAPER_TYPES}, then anything else paper, then
+     * {@link #AVOIDED_PAPER_TYPES}), newest release date breaking ties. An
+     * {@code ONLINE} printing is returned only when zero paper printings exist.
+     */
+    static PaperCard selectPaperFirstPrinting(final String realName) {
+        final StaticData staticData = StaticData.instance();
+        if (staticData == null) {
+            return null;
+        }
+        staticData.attemptToLoadCard(realName);
+        PaperCard best = null;
+        int bestRank = Integer.MAX_VALUE;
+        Date bestDate = null;
+        PaperCard onlineFallback = null;
+        Date onlineFallbackDate = null;
+        for (final PaperCard printing : staticData.getCommonCards().getAllCards(realName)) {
+            final CardEdition edition = staticData.getCardEdition(printing.getEdition());
+            if (edition == null || edition == CardEdition.UNKNOWN) {
+                continue;
+            }
+            final Date date = edition.getDate();
+            if (edition.getType() == CardEdition.Type.ONLINE) {
+                if (onlineFallback == null || isNewerPrinting(date, onlineFallbackDate)) {
+                    onlineFallback = printing;
+                    onlineFallbackDate = date;
+                }
+                continue;
+            }
+            final int rank = PREFERRED_PAPER_TYPES.contains(edition.getType()) ? 0
+                    : AVOIDED_PAPER_TYPES.contains(edition.getType()) ? 2 : 1;
+            if (best == null || rank < bestRank || (rank == bestRank && isNewerPrinting(date, bestDate))) {
+                best = printing;
+                bestRank = rank;
+                bestDate = date;
+            }
+        }
+        return best != null ? best : onlineFallback;
+    }
+
+    /** True when {@code date} is strictly newer than {@code bestDate} (null dates lose). */
+    private static boolean isNewerPrinting(final Date date, final Date bestDate) {
+        if (date == null) {
+            return false;
+        }
+        return bestDate == null || date.after(bestDate);
     }
 
     @Override
