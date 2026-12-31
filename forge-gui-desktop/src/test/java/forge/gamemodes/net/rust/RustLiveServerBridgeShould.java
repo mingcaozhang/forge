@@ -29,6 +29,7 @@ import forge.trackable.TrackableCollection;
 import forge.trackable.TrackableProperty;
 import forge.trackable.TrackableTypes;
 import forge.trackable.Tracker;
+import forge.util.collect.FCollection;
 import forge.util.collect.FCollectionView;
 import forge.util.Localizer;
 import org.mockito.Mockito;
@@ -241,6 +242,67 @@ public class RustLiveServerBridgeShould {
             Name:Mountain
             count=12
             Name:Lightning Bolt
+            """;
+
+    /**
+     * Multi-colour commander deck: Captain N'ghathrod ({@code 3UB}) cast from the
+     * command zone over a blue-black base with a Command Tower — the interactive
+     * {@code PayMana} flow (manual taps, {@code Auto}, {@code Cancel} rollback) and
+     * the pass-priority {@code undo_count}, mirroring the parity suite's
+     * {@code COMMANDER_DECK}.
+     */
+    private static final String COMMANDER_DECK = """
+            version=1
+            name=Multi-Color Commander [P15]
+            [Commander]
+            count=1
+            Name:Captain N'ghathrod
+            [Main]
+            count=1
+            Name:Command Tower
+            count=12
+            Name:Island
+            count=12
+            Name:Swamp
+            """;
+
+    /**
+     * The AI's blockers deck: a hasted flying Uktabi Drake plus two ground
+     * Grizzly Bears over a forest base, mirroring the parity suite's
+     * {@code BLOCK_AI_DECK} — the bears are the two ground attackers a staged
+     * block can be re-pointed between.
+     */
+    private static final String BLOCK_AI_DECK = """
+            version=1
+            name=Blocker AI [P15]
+            [Commander]
+            count=1
+            Name:Captain N'ghathrod
+            [Main]
+            count=1
+            Name:Uktabi Drake
+            count=2
+            Name:Grizzly Bears
+            count=20
+            Name:Forest
+            """;
+
+    /**
+     * The human's blockers deck: two Grizzly Bears (one cast mid-game) over a
+     * forest base — the forests double as the bear's {@code 1G} payment, mirroring
+     * the parity suite's {@code BLOCK_HUMAN_DECK}.
+     */
+    private static final String BLOCK_HUMAN_DECK = """
+            version=1
+            name=Blocker Human [P15]
+            [Commander]
+            count=1
+            Name:Captain N'ghathrod
+            [Main]
+            count=2
+            Name:Grizzly Bears
+            count=18
+            Name:Forest
             """;
 
     private static Process server;
@@ -481,6 +543,15 @@ public class RustLiveServerBridgeShould {
             final int solRing = findHandCardId(human, "Sol Ring");
             assertTrue(solRing > 0, "expected a Sol Ring in the opening hand");
             match.selectCardId(solRing);
+            // The cast pauses for interactive payment: Auto taps the Mountain as
+            // part of the {1} cost, then the stack window confirms the cast.
+            final JsonObject payment = match.nextManualPrompt("sol-ring payment");
+            assertEquals(kind(payment), "PAY_MANA");
+            assertEquals(message(payment), "Pay {1} for Sol Ring");
+            assertTrue(hasCardCandidates(payment),
+                    "the payment must offer the untapped Mountain as a source");
+            assertEquals(stringCandidates(payment), List.of("Auto", "Cancel"));
+            match.ok();
             final JsonObject castConfirm = match.nextManualPrompt("sol-ring cast confirm");
             assertEquals(kind(castConfirm), "CONFIRM");
             assertTrue(message(castConfirm).contains("Stack:"),
@@ -708,6 +779,11 @@ public class RustLiveServerBridgeShould {
                     continue;
                 }
                 if ("CONFIRM".equals(promptKind)) {
+                    match.ok();
+                    continue;
+                }
+                if ("PAY_MANA".equals(promptKind)) {
+                    // A paused cast payment: Auto taps the minimum sources and casts.
                     match.ok();
                     continue;
                 }
@@ -1045,6 +1121,15 @@ public class RustLiveServerBridgeShould {
                     "the played forest must be on the battlefield");
 
             match.selectCardId(drake);
+            // The cast pauses for interactive payment: Auto taps the Forest as
+            // part of the {G} cost, then the stack window confirms the cast.
+            final JsonObject payment = match.nextManualPrompt("drake payment");
+            assertEquals(kind(payment), "PAY_MANA");
+            assertEquals(message(payment), "Pay {G} for Uktabi Drake");
+            assertTrue(hasCardCandidates(payment),
+                    "the payment must offer the untapped forest as a source");
+            assertEquals(stringCandidates(payment), List.of("Auto", "Cancel"));
+            match.ok();
             final JsonObject castConfirm = match.nextManualPrompt("drake cast confirm");
             assertEquals(kind(castConfirm), "CONFIRM");
             assertTrue(message(castConfirm).contains("Stack:"),
@@ -1274,6 +1359,446 @@ public class RustLiveServerBridgeShould {
     }
 
     /**
+     * (10) AI-first turn leaves its land untapped: with both seats on the passive
+     * Plains deck, the probe finds a seed where the AI (seat 1) is the active seat
+     * at the mulligan. Keeping begins the match — the AI's turn 1 runs
+     * server-side (it drops one Plains and casts nothing), so driving to the
+     * human's Main leaves the AI with exactly one battlefield land that never
+     * entered tapped and was never tapped for mana it has no use for, while the
+     * human — attacked by nothing — sits at full life.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchKeepsAiFirstTurnLandUntappedOverTcp() throws Exception {
+        final long seed = probeSeatOpeningSeed(PASSIVE_AI_DECK, PASSIVE_AI_DECK, false);
+        try (final LiveMatch match = new LiveMatch(seed, PASSIVE_AI_DECK, PASSIVE_AI_DECK, "You", "AI")) {
+            final JsonObject mulligan = match.nextManualPrompt("mulligan");
+            assertEquals(kind(mulligan), "MULLIGAN",
+                    "the game opens on the mulligan decision");
+            // Keeping begins the match: the AI's turn 1 runs automatically (it
+            // plays one Plains and casts nothing), so driving to the human's Main
+            // settles the AI's idle turn-1 land.
+            match.ok();
+            final JsonObject current = driveToMain(match, "ai-first");
+            assertTrue(message(current).startsWith("Priority:"),
+                    "expected a priority stop, got: " + kind(current) + " " + message(current));
+
+            final PlayerView ai = match.ai();
+            assertNotNull(ai, "the AI PlayerView must decode from the snapshot");
+            final List<CardView> aiLand = new ArrayList<>();
+            ai.getBattlefield().forEach(aiLand::add);
+            assertEquals(aiLand.size(), 1,
+                    "the AI played exactly one land on turn 1: " + aiLand);
+            assertEquals(aiLand.get(0).getName(), "Plains",
+                    "the AI's turn-1 land is a Plains");
+            assertFalse(aiLand.get(0).isTapped(),
+                    "the AI's idle turn-1 Plains stays untapped");
+            assertEquals(match.human().getLife(), 40,
+                    "the AI attacked with nothing, the human is at full life");
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+        }
+    }
+
+    /**
+     * (11) Free first mulligan: the human-first opening offers the keep decision
+     * carrying the "Your first mulligan is free" note. Cancel takes the free
+     * mulligan — a full seven-card redrawn hand with no tuck prompt — and the
+     * re-offered decision drops the note (a second mulligan would tuck). Keeping
+     * then begins the human's turn-1 Main.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchTakesFreeFirstMulliganOverTcp() throws Exception {
+        final long seed = probeSeatOpeningSeed(PASSIVE_AI_DECK, PASSIVE_AI_DECK, true);
+        try (final LiveMatch match = new LiveMatch(seed, PASSIVE_AI_DECK, PASSIVE_AI_DECK, "You", "AI")) {
+            final JsonObject prompt = match.nextManualPrompt("mulligan");
+            assertEquals(kind(prompt), "MULLIGAN",
+                    "the game opens on the mulligan decision");
+            final String opening = message(prompt);
+            assertTrue(opening.contains("you are going first"),
+                    "the human is the active seat, got: " + opening);
+            assertTrue(opening.contains("first mulligan is free"),
+                    "the first mulligan is free, got: " + opening);
+            assertTrue(opening.contains("Do you want to keep your hand"),
+                    "the keep question, got: " + opening);
+
+            // Cancel takes the free mulligan: a full seven-card hand, no tuck, and
+            // the re-offered decision drops the "free" note.
+            match.cancel();
+            final JsonObject reoffered = match.nextManualPrompt("free mulligan reoffer");
+            assertEquals(kind(reoffered), "MULLIGAN",
+                    "still deciding after the free mulligan");
+            assertFalse(message(reoffered).contains("free"),
+                    "the second mulligan is no longer free, got: " + message(reoffered));
+            assertEquals(handCards(match.human()).size(), 7,
+                    "the free mulligan redraws a full seven-card hand");
+
+            match.ok();
+            final JsonObject current = driveToMain(match, "free-mulligan");
+            assertTrue(message(current).startsWith("Priority:"),
+                    "keeping began the human's turn-1 Main, got: " + kind(current)
+                            + " " + message(current));
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+        }
+    }
+
+    /**
+     * (12) Pass-priority undo depth: each manual land tap of the priority window
+     * deepens {@code undoCount} (0 → 1 → 2) while {@code UndoLastAction} rewinds
+     * only the newest tap (2 → 1) — returning its floated unit and untapping its
+     * source while the earlier tap stays spent. Playing a land never records a tap,
+     * so the window is fresh on each turn. The parity suite's two-Island manual-tap
+     * undo flow over the live wire, on a probed human-first seed so the turn counter
+     * advances cleanly to the human's second turn.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchTracksPassPriorityUndoDepthOverTcp() throws Exception {
+        // Two taps need two untapped Islands, i.e. two turns (one land per turn).
+        final long seed = probeSeatOpeningSeed(MANA_DECK, PASSIVE_AI_DECK, true, "Island");
+        try (final LiveMatch match = new LiveMatch(seed, MANA_DECK, PASSIVE_AI_DECK, "You", "AI")) {
+            final JsonObject mulligan = match.nextManualPrompt("mulligan");
+            assertEquals(kind(mulligan), "MULLIGAN");
+            match.ok();
+
+            final JsonObject priority = match.nextManualPrompt("turn-1 priority");
+            assertTrue(message(priority).startsWith("Priority:"),
+                    "expected a priority prompt message, got: " + message(priority));
+            match.seedSkipAllPhases();
+
+            final PlayerView human = match.human();
+            assertNotNull(human, "the human PlayerView must decode from the snapshot");
+
+            // Turn 1: play the first Island — playing a land records no tap.
+            final int first = findHandCardId(human, "Island");
+            assertTrue(first > 0, "expected an Island in the opening hand");
+            match.selectCardId(first);
+            JsonObject current = driveToMain(match, "after-land-1");
+            assertEquals(match.card(first).getZone(), ZoneType.Battlefield,
+                    "the first Island must be on the battlefield");
+            assertEquals(undoCount(current), 0, "playing a land records no taps");
+
+            // Pass the turn-1 stop and drive to turn 2 — the second land needs its
+            // own turn — keeping the turn-2 stop.
+            int guard = 0;
+            match.ok();
+            while (guard++ < 200) {
+                final JsonObject stop = match.nextManualPrompt("drive to turn 2");
+                if (match.gameView().getTurn() >= 2) {
+                    break;
+                }
+                if ("SELECT_CARD".equals(kind(stop)) && !optional(stop) && hasCardCandidates(stop)) {
+                    match.selectCardId(firstCardCandidate(stop));
+                } else {
+                    match.ok();
+                }
+            }
+            assertTrue(match.gameView().getTurn() >= 2,
+                    "the game never reached turn 2; wire=" + match.tee.recent(8));
+
+            // Turn 2: play a second Island, distinct from the first.
+            final int second = findHandCardId(human, "Island");
+            assertTrue(second > 0, "expected a second Island after the draw");
+            assertTrue(second != first, "the second Island is a different card");
+            match.selectCardId(second);
+            current = driveToMain(match, "after-land-2");
+            assertEquals(undoCount(current), 0, "playing the second land still records no taps");
+
+            // Tap the first Island: the window deepens to one, floating {U}.
+            match.selectCardId(first);
+            current = driveToMain(match, "after-tap-1");
+            assertEquals(undoCount(current), 1, "the first manual tap deepens the window");
+            assertEquals(human.getMana((byte) ManaAtom.BLUE), 1, "the first tap floats one blue");
+            assertTrue(match.card(first).isTapped(), "the first tapped Island is tapped");
+
+            // Tap the second Island: the window deepens to two, floating another {U}.
+            match.selectCardId(second);
+            current = driveToMain(match, "after-tap-2");
+            assertEquals(undoCount(current), 2, "the second manual tap deepens the window");
+            assertEquals(human.getMana((byte) ManaAtom.BLUE), 2, "the second tap floats another blue");
+            assertTrue(match.card(second).isTapped(), "the second tapped Island is tapped");
+
+            // Undo rewinds only the newest tap: the second Island untaps and its unit
+            // returns to the pool, while the first tap stays spent.
+            match.undoLastAction();
+            current = driveToMain(match, "after-undo");
+            assertEquals(undoCount(current), 1, "UndoLastAction rewinds the newest tap");
+            assertEquals(human.getMana((byte) ManaAtom.BLUE), 1,
+                    "UndoLastAction returns the newest floated unit");
+            assertFalse(match.card(second).isTapped(), "UndoLastAction untaps the rewound source");
+            assertTrue(match.card(first).isTapped(), "the earlier tap stays spent after one undo");
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+            assertEquals(match.tee.countUnitAction("UndoLastAction"), 1);
+        }
+    }
+
+    /**
+     * (13) Multi-colour commander cast from the command zone over a blue-black
+     * base: once five untapped basics are up, {@code Captain N'ghathrod} is
+     * offered as a cast candidate and clicking it opens the interactive
+     * {@code PAY_MANA} pause at the full quoted cost; a hand-tapped Island
+     * shrinks the remaining cost to {@code {3}{B}} while floating one blue,
+     * {@code Cancel} rolls the whole payment back (empty pool, untapped source,
+     * commander still in the command zone), and a re-click answered with
+     * {@code Auto} puts the commander on the stack and resolves it onto the
+     * battlefield with the passive AI untouched at 40. The parity suite's
+     * {@code multicolor_commander_cast_from_command_zone_over_tcp} and
+     * {@code interactive_pay_mana_mode_over_tcp} flows over the live wire, on a
+     * probed human-first seed.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchCastsMulticolorCommanderFromCommandZoneOverTcp() throws Exception {
+        final long seed = probeSeatOpeningSeed(COMMANDER_DECK, PASSIVE_AI_DECK, true,
+                "Island", "Swamp");
+        try (final LiveMatch match = new LiveMatch(seed, COMMANDER_DECK, PASSIVE_AI_DECK, "You", "AI")) {
+            final JsonObject mulligan = match.nextManualPrompt("mulligan");
+            assertEquals(kind(mulligan), "MULLIGAN");
+            match.ok();
+
+            final JsonObject priority = match.nextManualPrompt("turn-1 priority");
+            assertTrue(message(priority).startsWith("Priority:"),
+                    "expected a priority prompt message, got: " + message(priority));
+            match.seedSkipAllPhases();
+
+            final PlayerView human = match.human();
+            assertNotNull(human, "the human PlayerView must decode from the snapshot");
+
+            // Wait until five untapped basics (one blue, one black, three generic)
+            // can pay {3}{U}{B}.
+            final JsonObject payable = waitUntilPayable(match, priority,
+                    new int[]{ManaAtom.BLUE, ManaAtom.BLACK}, 3, "commander-cast");
+
+            final int commanderId = findCardIdIn(human.getCommand(), "Captain N'ghathrod");
+            assertTrue(commanderId > 0, "the commander must decode in the command zone");
+            assertTrue(inZone(human, ZoneType.Command, commanderId),
+                    "the commander is still in the command zone before the cast");
+            assertTrue(cardCandidateIds(payable).contains(commanderId),
+                    "a payable commander is offered as a cast candidate; prompt=" + payable);
+
+            // Clicking it opens the interactive payment at the full quoted cost.
+            match.selectCardId(commanderId);
+            final JsonObject paying = match.nextManualPrompt("commander payment");
+            assertEquals(kind(paying), "PAY_MANA", "clicking the commander pauses for payment");
+            assertEquals(message(paying), "Pay {3}{U}{B} for Captain N'ghathrod",
+                    "the payment opens at the full quoted cost");
+            assertEquals(stringCandidates(paying), List.of("Auto", "Cancel"),
+                    "the payment offers the Auto / Cancel string candidates");
+
+            // A hand tap: the Island floats one blue and the cost shrinks.
+            final int islandId = findUntappedBasicId(match, "Island");
+            assertTrue(islandId > 0, "expected an untapped Island to tap by hand");
+            match.selectCardId(islandId);
+            final JsonObject tapped = match.nextManualPrompt("commander tap");
+            assertEquals(kind(tapped), "PAY_MANA", "the manual tap stays inside the payment");
+            assertEquals(message(tapped), "Pay {3}{B} for Captain N'ghathrod",
+                    "the floated blue closes the blue slot");
+            assertEquals(human.getMana((byte) ManaAtom.BLUE), 1, "the hand tap floats one blue");
+            assertTrue(match.card(islandId).isTapped(), "the hand-tapped Island is tapped");
+
+            // Cancel rolls the payment back completely.
+            match.cancel();
+            final JsonObject rolled = driveToMain(match, "after-cancel-rollback");
+            assertEquals(human.getMana((byte) ManaAtom.BLUE), 0, "Cancel empties the pool");
+            assertFalse(match.card(islandId).isTapped(), "Cancel untaps the hand-tapped Island");
+            assertTrue(inZone(human, ZoneType.Command, commanderId),
+                    "Cancel leaves the commander uncast in the command zone");
+            assertTrue(message(rolled).startsWith("Priority:"),
+                    "the rollback lands on a priority stop, got: " + message(rolled));
+
+            // Re-open the payment and let Auto cast: the commander is on the stack
+            // behind the human's response window.
+            match.selectCardId(commanderId);
+            final JsonObject reopened = match.nextManualPrompt("commander payment reopened");
+            assertEquals(kind(reopened), "PAY_MANA", "re-clicking the commander reopens the payment");
+            assertTrue(message(reopened).contains("Captain N'ghathrod"),
+                    "the reopened payment names the commander, got: " + message(reopened));
+            match.ok();
+            match.nextManualPrompt("commander cast window");
+            assertTrue(stackIds(match).contains(commanderId),
+                    "Auto casts the commander onto the stack; wire=" + match.tee.recent(8));
+
+            match.ok();
+            driveToMain(match, "after-commander-resolves");
+            assertEquals(match.card(commanderId).getZone(), ZoneType.Battlefield,
+                    "the commander resolves onto the battlefield");
+            assertFalse(inZone(human, ZoneType.Command, commanderId),
+                    "the commander leaves the command zone");
+            assertEquals(match.ai().getLife(), 40, "the passive AI is untouched");
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+        }
+    }
+
+    /**
+     * (14) Declare Blockers staging, recall and confirm over the live wire: over
+     * the blockers decks the human casts both Grizzly Bears and lets the AI's
+     * single-attack turns through until two bears declare. The engine's first
+     * blocker click names the auto-selected attacker, a staged pair shows up in
+     * the live {@code CombatView} bands and in the card's {@code Blocking}
+     * property, re-clicking the pair recalls it, switching attacker re-points the
+     * prompt's message, and {@code Cancel} (Java {@code InputBlock}'s "Call Back")
+     * drops the named attacker and empties every band. Confirming the re-staged
+     * pairs trades both 2/2s with no combat damage reaching the human. The parity
+     * suite's {@code blockers_two_attackers},
+     * {@code declare_blockers_initial_pick_and_confirm_over_tcp} and
+     * {@code declare_blockers_reassignment_and_recall_over_tcp} flows over the
+     * live wire, on a probed human-first seed.
+     */
+    @Test(timeOut = 300_000)
+    public void liveMatchStagesAndRecallsBlockersOverTcp() throws Exception {
+        final long seed = probeSeatOpeningSeed(BLOCK_HUMAN_DECK, BLOCK_AI_DECK, true,
+                Map.of("Grizzly Bears", 2));
+        try (final LiveMatch match =
+                     new LiveMatch(seed, BLOCK_HUMAN_DECK, BLOCK_AI_DECK, "You", "AI")) {
+            final JsonObject mulligan = match.nextManualPrompt("mulligan");
+            assertEquals(kind(mulligan), "MULLIGAN");
+            match.ok();
+
+            final JsonObject priority = match.nextManualPrompt("turn-1 priority");
+            assertTrue(message(priority).startsWith("Priority:"),
+                    "expected a priority prompt message, got: " + message(priority));
+            match.seedSkipAllPhases();
+
+            final PlayerView human = match.human();
+            final PlayerView ai = match.ai();
+            assertNotNull(human, "the human PlayerView must decode from the snapshot");
+            assertNotNull(ai, "the AI PlayerView must decode from the snapshot");
+
+            // Cast both bears over the forest base: {1}{G} is payable from two
+            // untapped forests, and Auto completes each payment.
+            JsonObject current = priority;
+            for (int cast = 1; cast <= 2; cast++) {
+                current = waitUntilPayable(match, current, new int[]{ManaAtom.GREEN}, 1,
+                        "bear-cast");
+                final int bearId = findHandCardId(human, "Grizzly Bears");
+                assertTrue(bearId > 0, "expected a Grizzly Bears in hand for cast " + cast);
+                match.selectCardId(bearId);
+                final JsonObject paying = match.nextManualPrompt("bear " + cast + " payment");
+                assertEquals(kind(paying), "PAY_MANA", "the bear cast pauses for payment");
+                assertTrue(message(paying).contains("Grizzly Bears"),
+                        "the payment names the bear, got: " + message(paying));
+                match.ok();
+                match.nextManualPrompt("bear " + cast + " cast window");
+                assertTrue(stackIds(match).contains(bearId),
+                        "the bear is on the stack; wire=" + match.tee.recent(8));
+                match.ok();
+                current = driveToMain(match, "after-bear-" + cast);
+                assertEquals(match.card(bearId).getZone(), ZoneType.Battlefield,
+                        "the Grizzly Bears of cast " + cast + " resolved onto the battlefield");
+            }
+
+            // Let the AI's single-attack turns through until two bears declare.
+            final JsonObject block = driveToBlockWith(match, 2, "blockers");
+            assertEquals(kind(block), "BLOCK", "the prompt is the declare-blockers step");
+            final List<Integer> candidates = cardCandidateIds(block);
+            assertEquals(candidates.size(), 4,
+                    "the candidates are the two attackers then the human's two bears: "
+                            + candidates);
+            final int a1 = candidates.get(0);
+            final int a2 = candidates.get(1);
+            final int bear0 = candidates.get(2);
+            final int bear1 = candidates.get(3);
+            assertEquals(match.card(a1).getName(), "Grizzly Bears", "the first attacker is a bear");
+            assertEquals(match.card(a2).getName(), "Grizzly Bears", "the second attacker is a bear");
+            assertTrue(inZone(ai, ZoneType.Battlefield, a1) && inZone(ai, ZoneType.Battlefield, a2),
+                    "both attackers are the AI's bears");
+            assertEquals(match.card(bear0).getName(), "Grizzly Bears", "the first blocker is a bear");
+            assertEquals(match.card(bear1).getName(), "Grizzly Bears", "the second blocker is a bear");
+            assertTrue(inZone(human, ZoneType.Battlefield, bear0)
+                            && inZone(human, ZoneType.Battlefield, bear1),
+                    "both blockers are the human's bears");
+            assertEquals(message(block),
+                    "Select creatures to block Grizzly Bears (" + a1 + ")"
+                            + "  or select another attacker to declare blockers for.",
+                    "the prompt names the auto-selected first attacker");
+            assertEquals(stagedBlockerIds(match, a1), List.of(), "nothing is staged on a1 yet");
+            assertEquals(stagedBlockerIds(match, a2), List.of(), "nothing is staged on a2 yet");
+            assertFalse(match.card(bear0).isBlocking(), "bear0 is not blocking before staging");
+            assertFalse(match.card(bear1).isBlocking(), "bear1 is not blocking before staging");
+            final int lifeAtBlock = human.getLife();
+
+            // Click the first attacker, then bear0: the pair stages on both.
+            match.selectCardId(a1);
+            match.nextManualPrompt("stage a1");
+            match.selectCardId(bear0);
+            final JsonObject staged = match.nextManualPrompt("stage bear0");
+            assertEquals(kind(staged), "BLOCK", "staging stays in the declare-blockers step");
+            assertEquals(stagedBlockerIds(match, a1), List.of(bear0), "a1 is blocked by bear0");
+            assertEquals(stagedBlockerIds(match, a2), List.of(), "a2 is still unblocked");
+            assertTrue(match.card(bear0).isBlocking(), "bear0 is marked blocking");
+            assertFalse(match.card(bear1).isBlocking(), "bear1 is not blocking");
+
+            // Re-clicking the staged pair recalls it.
+            match.selectCardId(a1);
+            match.nextManualPrompt("recall a1");
+            match.selectCardId(bear0);
+            match.nextManualPrompt("recall bear0");
+            assertEquals(stagedBlockerIds(match, a1), List.of(), "the toggle recalls the pair");
+            assertEquals(stagedBlockerIds(match, a2), List.of(), "a2 stays unblocked");
+            assertFalse(match.card(bear0).isBlocking(), "bear0 is no longer blocking");
+
+            // Switch the block target to the second attacker: the message follows.
+            match.selectCardId(a2);
+            final JsonObject switched = match.nextManualPrompt("switch attacker");
+            assertEquals(message(switched),
+                    "Select creatures to block Grizzly Bears (" + a2 + ")"
+                            + "  or select another attacker to declare blockers for.",
+                    "switching the attacker updates the named target");
+
+            // Stage bear1 against a2, then Call Back the staging with Cancel.
+            match.selectCardId(bear1);
+            match.nextManualPrompt("stage bear1");
+            assertEquals(stagedBlockerIds(match, a2), List.of(bear1), "bear1 is staged against a2");
+            match.cancel();
+            final JsonObject recalled = match.nextManualPrompt("call back");
+            assertEquals(message(recalled), "Select another attacker to declare blockers for.",
+                    "the recall drops the named attacker");
+            assertEquals(stagedBlockerIds(match, a1), List.of(), "the recall empties a1's band");
+            assertEquals(stagedBlockerIds(match, a2), List.of(), "the recall empties a2's band");
+            assertFalse(match.card(bear0).isBlocking(), "bear0 is not blocking after the recall");
+            assertFalse(match.card(bear1).isBlocking(), "bear1 is not blocking after the recall");
+
+            // Re-stage both pairs and confirm: the 2/2s trade, no player damage.
+            match.selectCardId(a1);
+            match.nextManualPrompt("re-stage a1");
+            match.selectCardId(bear0);
+            match.nextManualPrompt("re-stage bear0");
+            match.selectCardId(a2);
+            match.nextManualPrompt("re-stage a2");
+            match.selectCardId(bear1);
+            match.nextManualPrompt("re-stage bear1");
+            assertEquals(stagedBlockerIds(match, a1), List.of(bear0), "a1 is blocked by bear0");
+            assertEquals(stagedBlockerIds(match, a2), List.of(bear1), "a2 is blocked by bear1");
+
+            match.ok();
+            driveToMain(match, "after-block-confirm");
+            assertEquals(human.getLife(), lifeAtBlock, "the blocked combat deals no player damage");
+            assertTrue(inZone(ai, ZoneType.Graveyard, a1) && inZone(ai, ZoneType.Graveyard, a2),
+                    "both attacking bears died");
+            assertTrue(inZone(human, ZoneType.Graveyard, bear0)
+                            && inZone(human, ZoneType.Graveyard, bear1),
+                    "both blocking bears died");
+
+            final String outcome = match.concedeToOutcome("concede");
+            assertTrue(outcome.contains("AllOpponentsLost"),
+                    "expected a conceded outcome, got: " + outcome);
+            assertEquals(match.tee.countUnitAction("Concede"), 1);
+        }
+    }
+
+    /**
      * Steps to the next manual prompt after an action, answering an interposed
      * CONFIRM stop with Ok so the caller always lands on the post-action
      * priority stop.
@@ -1312,6 +1837,13 @@ public class RustLiveServerBridgeShould {
             if (humanMain) {
                 return prompt;
             }
+            // A paused cast payment is completed by Auto (`Ok`), which auto-taps
+            // the minimum sources and casts the spell, so driving through it
+            // still reaches Main — the parity suite's drive_to_main ordering.
+            if ("PAY_MANA".equals(kind(prompt))) {
+                match.ok();
+                continue;
+            }
             if (priority || optional(prompt)) {
                 match.ok();
                 continue;
@@ -1320,6 +1852,279 @@ public class RustLiveServerBridgeShould {
         }
         throw new AssertionError(context + ": no Main stop within 400 lines; wire="
                 + match.tee.recent(8));
+    }
+
+    /**
+     * Whether the decoded card is a land: its {@code Current} CardStateView
+     * carries the land type line. Null-safe for a card whose state has not
+     * decoded yet.
+     */
+    private static boolean isLandCard(final CardView card) {
+        if (card == null) {
+            return false;
+        }
+        final CardView.CardStateView state = card.getCurrentState();
+        return state != null && state.isLand();
+    }
+
+    /**
+     * The colour an untapped basic land named {@code name} produces, read off its
+     * wire {@code Name} — the wire carries no produced-colour property and only
+     * basics are tapped by hand here. {@code null} for a nonbasic (a Command
+     * Tower, say), which no hand tap can pay a coloured pip with.
+     */
+    private static Integer basicLandColor(final String name) {
+        return switch (name) {
+            case "Plains" -> ManaAtom.WHITE;
+            case "Island" -> ManaAtom.BLUE;
+            case "Swamp" -> ManaAtom.BLACK;
+            case "Mountain" -> ManaAtom.RED;
+            case "Forest" -> ManaAtom.GREEN;
+            default -> null;
+        };
+    }
+
+    /** How many cards named {@code name} the seat holds in hand. */
+    private static int handCount(final PlayerView human, final String name) {
+        int count = 0;
+        for (final CardView card : handCards(human)) {
+            if (name.equals(card.getName())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** Whether the seat's decoded {@code zone} holds the card id. */
+    private static boolean inZone(final PlayerView player, final ZoneType zone, final int cardId) {
+        if (player == null) {
+            return false;
+        }
+        for (final CardView card : player.getCards(zone)) {
+            if (card != null && card.getId() == cardId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The id of the first card named {@code name} in the collection, or -1. */
+    private static int findCardIdIn(final FCollectionView<CardView> cards, final String name) {
+        if (cards == null) {
+            return -1;
+        }
+        for (final CardView card : cards) {
+            if (card != null && name.equals(card.getName())) {
+                return card.getId();
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * The id of an untapped basic land named {@code name} on the human's
+     * battlefield — the parity suite's {@code find_untapped_basic} by name, the
+     * source a hand tap floats during a {@code PAY_MANA} pause (the prompt's
+     * candidates are the untapped sources, so the guard accepts the tap).
+     */
+    private static int findUntappedBasicId(final LiveMatch match, final String name) {
+        final PlayerView human = match.human();
+        if (human == null) {
+            return -1;
+        }
+        for (final CardView card : human.getBattlefield()) {
+            if (card != null && !card.isTapped() && name.equals(card.getName())) {
+                return card.getId();
+            }
+        }
+        return -1;
+    }
+
+    /** The prompt's raw wire card-candidate ids, in wire order. */
+    private static List<Integer> cardCandidateIds(final JsonObject prompt) {
+        final List<Integer> ids = new ArrayList<>();
+        final JsonElement candidates = prompt.get("cardCandidates");
+        if (candidates == null || !candidates.isJsonArray()) {
+            return ids;
+        }
+        for (final JsonElement id : candidates.getAsJsonArray()) {
+            if (id != null && !id.isJsonNull()) {
+                ids.add(id.getAsInt());
+            }
+        }
+        return ids;
+    }
+
+    /** The card ids currently on the stack, in wire order. */
+    private static List<Integer> stackIds(final LiveMatch match) {
+        final List<Integer> ids = new ArrayList<>();
+        final GameView gameView = match.gameView();
+        if (gameView == null) {
+            return ids;
+        }
+        for (final StackItemView item : gameView.getStack()) {
+            final CardView card = item == null ? null : item.getCardView();
+            if (card != null) {
+                ids.add(card.getId());
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * Whether the human's untapped basic lands can pay {@code generic} generic
+     * mana plus one tap of every colour in {@code colors} — the parity suite's
+     * {@code can_tap_for}, read off the live tracker instead of the wire.
+     */
+    private static boolean canTapFor(final PlayerView human, final int[] colors, final int generic) {
+        if (human == null) {
+            return false;
+        }
+        final Map<Integer, Integer> untapped = new HashMap<>();
+        int total = 0;
+        for (final CardView card : human.getBattlefield()) {
+            if (card == null || card.isTapped()) {
+                continue;
+            }
+            final Integer color = basicLandColor(card.getName());
+            if (color == null) {
+                continue;
+            }
+            untapped.merge(color, 1, Integer::sum);
+            total++;
+        }
+        for (final int color : colors) {
+            final int count = untapped.getOrDefault(color, 0);
+            if (count == 0) {
+                return false;
+            }
+            untapped.put(color, count - 1);
+            total--;
+        }
+        return total >= generic;
+    }
+
+    /**
+     * Advances the match one step toward the human's next Main, mirroring the
+     * parity suite's {@code advance}: it plays a land out of the *prompt's*
+     * candidates — the live guard's allowed set, which the whole hand listing is
+     * not — and falls through to passing priority when the play does not shrink
+     * the hand (the land drop is spent, or the play was rejected).
+     */
+    private static JsonObject advance(final LiveMatch match, final String context) {
+        final PlayerView human = match.human();
+        final int handBefore = human == null ? 0 : handCards(human).size();
+        int landId = -1;
+        for (final CardView card : match.promptCards()) {
+            if (card.getZone() == ZoneType.Hand && isLandCard(card)) {
+                landId = card.getId();
+                break;
+            }
+        }
+        if (landId > 0) {
+            match.selectCardId(landId);
+            final JsonObject stop = driveToMain(match, context);
+            if (handCards(match.human()).size() < handBefore) {
+                return stop;
+            }
+        }
+        match.ok();
+        return driveToMain(match, context);
+    }
+
+    /**
+     * Waits — playing one land per turn and passing priority otherwise — until the
+     * human's untapped basic lands can pay {@code colors} plus {@code generic}
+     * generic, then returns the human-main stop the payment is made from (the
+     * parity suite's {@code wait_until_payable}).
+     */
+    private static JsonObject waitUntilPayable(final LiveMatch match, final JsonObject current,
+                                               final int[] colors, final int generic,
+                                               final String context) {
+        JsonObject settled = current;
+        for (int i = 0; i < 40; i++) {
+            if (canTapFor(match.human(), colors, generic)) {
+                return settled;
+            }
+            settled = advance(match, context);
+        }
+        throw new AssertionError(context + ": the cost was never payable within 40 steps; wire="
+                + match.tee.recent(8));
+    }
+
+    /**
+     * Drives from the current prompt to the human's declare-blockers prompt,
+     * passing priority and optional stops with {@code Ok} en route (the parity
+     * suite's {@code drive_to_block}). Panics on a mulligan prompt or a selection
+     * pause, both of which a caller must answer.
+     */
+    private static JsonObject driveToBlock(final LiveMatch match, final String context) {
+        for (int i = 0; i < 400; i++) {
+            final JsonObject prompt = match.nextManualPrompt(context);
+            if ("MULLIGAN".equals(kind(prompt))) {
+                throw new AssertionError(context
+                        + ": a mulligan prompt appeared after the game began");
+            }
+            if ("BLOCK".equals(kind(prompt))) {
+                return prompt;
+            }
+            if (message(prompt).startsWith("Priority: ") || optional(prompt)) {
+                match.ok();
+                continue;
+            }
+            throw new AssertionError(context + ": a selection pause arrived while driving to the "
+                    + "blockers step: " + kind(prompt) + " " + message(prompt) + "; wire="
+                    + match.tee.recent(8));
+        }
+        throw new AssertionError(context + ": no Block prompt within 400 actions; wire="
+                + match.tee.recent(8));
+    }
+
+    /**
+     * Drives to the first declare-blockers prompt with at least {@code minAttackers}
+     * declared attackers, passing every earlier blocker step with an empty
+     * {@code Ok} (nothing staged lets the attackers through) and every human-main
+     * stop into the next turn (the parity suite's {@code drive_to_block_with}).
+     * The stop is always answered before the next line is read, and the attacker
+     * count is re-read from the {@code CombatView} each wave because every
+     * snapshot decodes a fresh one.
+     */
+    private static JsonObject driveToBlockWith(final LiveMatch match, final int minAttackers,
+                                               final String context) {
+        for (int wave = 0; wave < 24; wave++) {
+            match.ok();
+            final JsonObject block = driveToBlock(match, context);
+            final CombatView combat = match.gameView().getCombat();
+            if (combat != null && combat.getNumAttackers() >= minAttackers) {
+                return block;
+            }
+        }
+        throw new AssertionError(context + ": no declare-blockers prompt with " + minAttackers
+                + "+ attackers within 24 blocker steps; wire=" + match.tee.recent(8));
+    }
+
+    /**
+     * The blocker ids staged against the attacker, read off the freshly decoded
+     * {@code CombatView}: the server renders staged ({@code pending_blocks}) pairs
+     * into the band's blockers during the declare-blockers step, so this is the
+     * live staging state a click left behind. Empty when the attacker is not in
+     * the decoded combat or has no blockers.
+     */
+    private static List<Integer> stagedBlockerIds(final LiveMatch match, final int attackerId) {
+        final List<Integer> staged = new ArrayList<>();
+        final CombatView combat = match.gameView().getCombat();
+        final CardView attacker = match.card(attackerId);
+        if (combat == null || attacker == null) {
+            return staged;
+        }
+        final FCollection<CardView> blockers = combat.getBlockers(attacker);
+        if (blockers == null) {
+            return staged;
+        }
+        for (final CardView blocker : blockers) {
+            staged.add(blocker.getId());
+        }
+        return staged;
     }
 
     // ---------------------------------------------------------------------
@@ -1998,6 +2803,12 @@ public class RustLiveServerBridgeShould {
         return max == null || max.isJsonNull() ? 0 : max.getAsInt();
     }
 
+    /** The prompt's pass-priority undo depth; the wire omits a zero count. */
+    private static int undoCount(final JsonObject prompt) {
+        final JsonElement undo = prompt.get("undoCount");
+        return undo == null || undo.isJsonNull() ? 0 : undo.getAsInt();
+    }
+
     private static boolean hasCardCandidates(final JsonObject prompt) {
         final JsonElement ids = prompt.get("cardCandidates");
         return ids != null && ids.isJsonArray() && !ids.getAsJsonArray().isEmpty();
@@ -2189,6 +3000,11 @@ public class RustLiveServerBridgeShould {
                 match.ok();
                 continue;
             }
+            if ("PAY_MANA".equals(promptKind)) {
+                // A paused cast payment: Auto taps the minimum sources and casts.
+                match.ok();
+                continue;
+            }
             throw new AssertionError("unexpected prompt in the attach drive: "
                     + promptKind + " " + message(prompt) + "; wire=" + match.tee.recent(8));
         }
@@ -2262,6 +3078,89 @@ public class RustLiveServerBridgeShould {
         }
         throw new AssertionError("no seed in 42000..42600 deals an opening hand with: "
                 + String.join(", ", wanted));
+    }
+
+    /**
+     * Probes throwaway matches on successive seeds (the parity suite's
+     * {@code probe_seat_seed} pattern) until one both seats the desired player as
+     * the active player and deals a human opening hand holding every wanted card.
+     * The seat is read from the mulligan prompt's message — the human-first opening
+     * reads "you are going first", the AI-first opening names the AI and gives the
+     * human its departure position ("you are going 2nd") — so no raw
+     * {@code PlayerTurn} wire field is needed. Each probe is a fresh connection:
+     * start the match, read the mulligan prompt, check the seat and the dealt hand,
+     * drop it — the server deals deterministically from the seed, so the probed
+     * seed replays the same opening on the real match.
+     */
+    private static long probeSeatOpeningSeed(final String humanDeck, final String aiDeck,
+                                             final boolean humanFirst,
+                                             final String... wanted) throws Exception {
+        for (long seed = 42_000L; seed <= 42_600L; seed++) {
+            try {
+                try (final LiveMatch probe = new LiveMatch(seed, humanDeck, aiDeck, "You", "AI")) {
+                    final JsonObject prompt = probe.nextManualPrompt("probe " + seed);
+                    if (!"MULLIGAN".equals(kind(prompt))) {
+                        continue;
+                    }
+                    if (message(prompt).contains("you are going first") != humanFirst) {
+                        continue;
+                    }
+                    final PlayerView human = probe.human();
+                    boolean found = human != null;
+                    for (final String name : wanted) {
+                        if (found && findHandCardId(human, name) < 0) {
+                            found = false;
+                        }
+                    }
+                    if (found) {
+                        return seed;
+                    }
+                }
+            } catch (final AssertionError ignored) {
+                // a probe seed that errors or stalls is simply not the seed
+            }
+        }
+        throw new AssertionError("no seed in 42000..42600 seats "
+                + (humanFirst ? "the human" : "the AI")
+                + " first and deals an opening hand with: " + String.join(", ", wanted));
+    }
+
+    /**
+     * The {@code probeSeatOpeningSeed} probe above for a hand that must hold every
+     * named card in {@code wanted} at least as many times as its count — a
+     * multiplicity requirement the {@code String...} form cannot express.
+     */
+    private static long probeSeatOpeningSeed(final String humanDeck, final String aiDeck,
+                                             final boolean humanFirst,
+                                             final Map<String, Integer> wanted) throws Exception {
+        for (long seed = 42_000L; seed <= 42_600L; seed++) {
+            try {
+                try (final LiveMatch probe = new LiveMatch(seed, humanDeck, aiDeck, "You", "AI")) {
+                    final JsonObject prompt = probe.nextManualPrompt("probe " + seed);
+                    if (!"MULLIGAN".equals(kind(prompt))) {
+                        continue;
+                    }
+                    if (message(prompt).contains("you are going first") != humanFirst) {
+                        continue;
+                    }
+                    final PlayerView human = probe.human();
+                    boolean found = human != null;
+                    for (final Map.Entry<String, Integer> entry : wanted.entrySet()) {
+                        if (found && handCount(human, entry.getKey()) < entry.getValue()) {
+                            found = false;
+                        }
+                    }
+                    if (found) {
+                        return seed;
+                    }
+                }
+            } catch (final AssertionError ignored) {
+                // a probe seed that errors or stalls is simply not the seed
+            }
+        }
+        throw new AssertionError("no seed in 42000..42600 seats "
+                + (humanFirst ? "the human" : "the AI")
+                + " first and deals an opening hand with: " + wanted);
     }
 
     /**
