@@ -151,18 +151,7 @@ public final class RustGameSession implements AutoCloseable {
 
     public void startMatch(final long seed, final String humanDeck, final String aiDeck,
                            final String humanName, final String aiName) {
-        if (humanName != null && !humanName.isEmpty()) {
-            this.humanName = humanName;
-        }
-        if (aiName != null && !aiName.isEmpty()) {
-            this.aiName = aiName;
-        }
-        RustJsonLines.RustLine firstLine = client.readLine();
-        if (!"hello".equals(firstLine.type())) {
-            throw RustProtocolException.invalidLine(firstLine.type());
-        }
-        client.sendHello();
-        client.sendStart(
+        startMatch(
                 seed,
                 List.of(humanDeck, aiDeck),
                 List.of(
@@ -170,6 +159,33 @@ public final class RustGameSession implements AutoCloseable {
                         new RustJsonLines.PlayerSpec(aiName, "ai")
                 )
         );
+    }
+
+    /** Starts a 2-4 player Commander match on the Rust server (seat 0 human, remaining seats AI). */
+    public void startMatch(final long seed, final List<String> decks,
+                           final List<RustJsonLines.PlayerSpec> players) {
+        if (players != null && !players.isEmpty()) {
+            final String firstName = players.get(0).name();
+            if (firstName != null && !firstName.isEmpty()) {
+                this.humanName = firstName;
+            }
+            final List<String> oppNames = new ArrayList<>();
+            for (int i = 1; i < players.size(); i++) {
+                final String name = players.get(i).name();
+                if (name != null && !name.isEmpty()) {
+                    oppNames.add(name);
+                }
+            }
+            if (!oppNames.isEmpty()) {
+                this.aiName = String.join(", ", oppNames);
+            }
+        }
+        RustJsonLines.RustLine firstLine = client.readLine();
+        if (!"hello".equals(firstLine.type())) {
+            throw RustProtocolException.invalidLine(firstLine.type());
+        }
+        client.sendHello();
+        client.sendStart(seed, decks, players);
     }
 
     /** Reads one blocking line from the server. Intended to run off the EDT. */

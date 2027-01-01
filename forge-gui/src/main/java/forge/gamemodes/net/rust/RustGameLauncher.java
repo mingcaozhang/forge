@@ -54,10 +54,23 @@ public final class RustGameLauncher implements AutoCloseable {
         return new RustGameLauncher(gui, new RustClient(new InetSocketAddress(host, port)), onMatchOver);
     }
 
-    /** Non-blocking: spawns a daemon pump thread that runs the whole match. */
+    /** Non-blocking: spawns a daemon pump thread that runs a 2-player match. */
     public void start(final long seed, final String humanDeckSpec, final String aiDeckSpec,
                       final String humanName, final String aiName) {
-        pumpThread = new Thread(() -> run(seed, humanDeckSpec, aiDeckSpec, humanName, aiName), "rust-match-pump");
+        start(
+                seed,
+                List.of(humanDeckSpec, aiDeckSpec),
+                List.of(
+                        new RustJsonLines.PlayerSpec(humanName, "human"),
+                        new RustJsonLines.PlayerSpec(aiName, "ai")
+                )
+        );
+    }
+
+    /** Non-blocking: spawns a daemon pump thread that runs a 2-4 player Commander pod. */
+    public void start(final long seed, final List<String> deckSpecs,
+                      final List<RustJsonLines.PlayerSpec> players) {
+        pumpThread = new Thread(() -> run(seed, deckSpecs, players), "rust-match-pump");
         pumpThread.setDaemon(true);
         pumpThread.start();
     }
@@ -65,11 +78,28 @@ public final class RustGameLauncher implements AutoCloseable {
     /** Synchronous pump: handshake, read/apply lines, open the view, finish. For tests and the pump thread. */
     void run(final long seed, final String humanDeckSpec, final String aiDeckSpec,
              final String humanName, final String aiName) {
+        run(
+                seed,
+                List.of(humanDeckSpec, aiDeckSpec),
+                List.of(
+                        new RustJsonLines.PlayerSpec(humanName, "human"),
+                        new RustJsonLines.PlayerSpec(aiName, "ai")
+                )
+        );
+    }
+
+    /** Synchronous pump for a 2-4 player Commander pod. */
+    void run(final long seed, final List<String> deckSpecs,
+             final List<RustJsonLines.PlayerSpec> players) {
+        final List<String> seatNames = new ArrayList<>(players.size());
+        for (final RustJsonLines.PlayerSpec spec : players) {
+            seatNames.add(spec.name());
+        }
         try {
-            session.startMatch(seed, humanDeckSpec, aiDeckSpec, humanName, aiName);
+            session.startMatch(seed, deckSpecs, players);
             while (!stopped) {
                 final RustJsonLines.RustLine line = session.readLine();
-                FThreads.invokeInEdtNowOrLater(() -> applyLine(line, humanName));
+                FThreads.invokeInEdtNowOrLater(() -> applyLine(line, seatNames));
                 if ("outcome".equals(line.type()) || "error".equals(line.type())) {
                     break;
                 }
@@ -80,10 +110,10 @@ public final class RustGameLauncher implements AutoCloseable {
         }
     }
 
-    private void applyLine(final RustJsonLines.RustLine line, final String humanName) {
+    private void applyLine(final RustJsonLines.RustLine line, final List<String> seatNames) {
         session.applyLine(line);
         if (session.getGameView() != null) {
-            openViewIfNeeded(humanName);
+            openViewIfNeeded(seatNames);
             session.syncMatchChrome();
             if ("snapshot".equals(line.type())) {
                 session.surfacePrompt();
@@ -91,13 +121,14 @@ public final class RustGameLauncher implements AutoCloseable {
         }
     }
 
-    private void openViewIfNeeded(final String humanName) {
+    private void openViewIfNeeded(final List<String> seatNames) {
         if (viewOpened) {
             return;
         }
         viewOpened = true;
         final GameView gameView = session.getGameView();
         final Tracker tracker = session.getTracker();
+        final String humanName = !seatNames.isEmpty() ? seatNames.get(0) : "You";
         final PlayerView human = ensurePlayer(tracker, HUMAN_SEAT, humanName, false);
         final List<PlayerView> seats = new ArrayList<>();
         seats.add(human);
@@ -117,13 +148,16 @@ public final class RustGameLauncher implements AutoCloseable {
                     }
                 }
                 if (!known) {
-                    seats.add(ensurePlayer(tracker, seat.getId(), null, true));
+                    final String seatName = seat.getId() >= 0 && seat.getId() < seatNames.size()
+                            ? seatNames.get(seat.getId()) : null;
+                    seats.add(ensurePlayer(tracker, seat.getId(), seatName, true));
                 }
             }
         }
         if (seats.size() == 1) {
             // Minimal test snapshots may omit the player graph entirely.
-            seats.add(ensurePlayer(tracker, AI_SEAT, "AI", true));
+            final String fallbackAiName = seatNames.size() > 1 ? seatNames.get(1) : "AI";
+            seats.add(ensurePlayer(tracker, AI_SEAT, fallbackAiName, true));
         }
         gameView.set(TrackableProperty.Players, new TrackableCollection<>(seats));
         gui.setOriginalGameController(human, controller);

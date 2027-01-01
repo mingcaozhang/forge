@@ -20,6 +20,7 @@ import forge.game.player.RegisteredPlayer;
 import forge.gamemodes.net.event.UpdateLobbyPlayerEvent;
 import forge.gamemodes.net.rust.RustDeckSpec;
 import forge.gamemodes.net.rust.RustGameLauncher;
+import forge.gamemodes.net.rust.RustJsonLines;
 import forge.gui.GuiBase;
 import forge.gui.interfaces.IGuiGame;
 import forge.gui.util.SOptionPane;
@@ -483,31 +484,46 @@ public abstract class GameLobby implements IHasGameType {
         return FModel.getPreferences().getPrefBoolean(FPref.RUST_BACKEND_ENABLED);
     }
 
-    /** Builds a runnable that connects to the Rust server and plays the human vs AI match there. */
+    /** Builds a runnable that connects to the Rust server and plays a 2-4 player human vs AI Commander match there. */
     private Runnable startRustMatch(final List<LobbySlot> activeSlots) {
         LobbySlot humanSlot = null;
-        LobbySlot aiSlot = null;
+        int localCount = 0;
+        final List<LobbySlot> aiSlots = new ArrayList<>();
         for (final LobbySlot slot : activeSlots) {
             if (slot.getType() == LobbySlotType.LOCAL) {
                 humanSlot = slot;
+                localCount++;
             } else if (slot.getType() == LobbySlotType.AI) {
-                aiSlot = slot;
+                aiSlots.add(slot);
             }
         }
-        if (activeSlots.size() != 2 || humanSlot == null || aiSlot == null) {
-            SOptionPane.showMessageDialog(Localizer.getInstance().getMessage("lblRequiredLeastTwoPlayerStartGame"));
+        if (localCount != 1 || aiSlots.isEmpty() || activeSlots.size() > 4
+                || activeSlots.size() != localCount + aiSlots.size()) {
+            SOptionPane.showMessageDialog(
+                    "The Rust backend currently supports 1 human player and 1 to 3 AI opponents (2-4 players total).",
+                    "Rust Backend");
             return null;
         }
-        if (humanSlot.getDeck() == null || aiSlot.getDeck() == null) {
+        if (humanSlot.getDeck() == null) {
             SOptionPane.showMessageDialog(Localizer.getInstance().getMessage("lblPleaseSpecifyPlayerDeck", humanSlot.getName()));
             return null;
         }
+        for (final LobbySlot aiSlot : aiSlots) {
+            if (aiSlot.getDeck() == null) {
+                SOptionPane.showMessageDialog(Localizer.getInstance().getMessage("lblPleaseSpecifyPlayerDeck", aiSlot.getName()));
+                return null;
+            }
+        }
 
         final IGuiGame gui = getGui(data.slots.indexOf(humanSlot));
-        final String humanName = humanSlot.getName();
-        final String aiName = aiSlot.getName();
-        final Deck humanDeck = humanSlot.getDeck();
-        final Deck aiDeck = aiSlot.getDeck();
+        final List<String> deckSpecs = new ArrayList<>(activeSlots.size());
+        final List<RustJsonLines.PlayerSpec> players = new ArrayList<>(activeSlots.size());
+        deckSpecs.add(RustDeckSpec.toDeckSpec(humanSlot.getDeck(), humanSlot.getName()));
+        players.add(new RustJsonLines.PlayerSpec(humanSlot.getName(), "human"));
+        for (final LobbySlot aiSlot : aiSlots) {
+            deckSpecs.add(RustDeckSpec.toDeckSpec(aiSlot.getDeck(), aiSlot.getName()));
+            players.add(new RustJsonLines.PlayerSpec(aiSlot.getName(), "ai"));
+        }
         final IPreferences prefs = FModel.getPreferences();
         final String host = prefs.getPref(FPref.RUST_SERVER_HOST);
         final int port = prefs.getPrefInt(FPref.RUST_SERVER_PORT);
@@ -515,10 +531,7 @@ public abstract class GameLobby implements IHasGameType {
         return () -> {
             try {
                 final RustGameLauncher launcher = RustGameLauncher.connect(gui, host, port, this::onMatchOver);
-                launcher.start(ThreadLocalRandom.current().nextLong(),
-                        RustDeckSpec.toDeckSpec(humanDeck, humanName),
-                        RustDeckSpec.toDeckSpec(aiDeck, aiName),
-                        humanName, aiName);
+                launcher.start(ThreadLocalRandom.current().nextLong(), deckSpecs, players);
                 onGameStarted();
             } catch (final IOException e) {
                 SOptionPane.showErrorDialog("Could not connect to the Rust backend at " + host + ":" + port, "Rust Backend");
