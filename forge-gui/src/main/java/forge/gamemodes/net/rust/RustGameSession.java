@@ -127,6 +127,17 @@ public final class RustGameSession implements AutoCloseable {
      */
     private final Map<Integer, Map<TrackableProperty, Object>> lastAppliedProps = new HashMap<>();
 
+    /**
+     * Packet/keys received before {@link #notifyViewOpened()} (the initial
+     * snapshot arrives before {@code CMatchUI.openView} initializes {@code
+     * sortedPlayers} and its {@code VField}/{@code VHand} views, so calling
+     * {@code updateZones}/{@code updateLives}/{@code updateManaPool}/
+     * {@code updateCards} earlier NPEs in {@code CMatchUI.getPlayerIndex}).
+     * Flushed once when the view opens.
+     */
+    private DeltaPacket deferredPacket;
+    private Set<Integer> deferredChangedKeys;
+
     public RustGameSession(final RustClient client, final IGuiGame gui) {
         this(client, gui, null);
     }
@@ -182,9 +193,21 @@ public final class RustGameSession implements AutoCloseable {
         applyLine(readLine());
     }
 
-    /** Marks the match screen open so subsequent snapshots/deltas drive turn & phase HUD chrome. */
+    /**
+     * Marks the match screen open so subsequent snapshots/deltas drive turn,
+     * phase, and incremental zone/card updates, and flushes any initial packet
+     * that arrived before the view was opened.
+     */
     public void notifyViewOpened() {
         viewOpened = true;
+        if (deferredPacket != null) {
+            final DeltaPacket packet = deferredPacket;
+            final Set<Integer> changedKeys = deferredChangedKeys;
+            deferredPacket = null;
+            deferredChangedKeys = null;
+            dispatchIncrementalUpdates(packet, changedKeys);
+            recordAppliedProps(packet);
+        }
     }
 
     /** Updates the turn header ("T:N [Commander]"), active phase pill, and stack panel when game state advances. */
@@ -356,8 +379,13 @@ public final class RustGameSession implements AutoCloseable {
         applyRealCardIdentity(packet);
         final Set<Integer> changedKeys = computeChangedObjectKeys(packet);
         gui.applyDelta(packet);
-        dispatchIncrementalUpdates(packet, changedKeys);
-        recordAppliedProps(packet);
+        if (viewOpened) {
+            dispatchIncrementalUpdates(packet, changedKeys);
+            recordAppliedProps(packet);
+        } else {
+            deferredPacket = packet;
+            deferredChangedKeys = changedKeys;
+        }
         applyLogEntries(payload);
         lastSequence = packet.getSequenceNumber();
         pendingPrompt = extractPrompt(payload);
@@ -371,8 +399,13 @@ public final class RustGameSession implements AutoCloseable {
         applyRealCardIdentity(packet);
         final Set<Integer> changedKeys = computeChangedObjectKeys(packet);
         gui.applyDelta(packet);
-        dispatchIncrementalUpdates(packet, changedKeys);
-        recordAppliedProps(packet);
+        if (viewOpened) {
+            dispatchIncrementalUpdates(packet, changedKeys);
+            recordAppliedProps(packet);
+        } else {
+            deferredPacket = packet;
+            deferredChangedKeys = changedKeys;
+        }
         applyLogEntries(payload);
         lastSequence = packet.getSequenceNumber();
         pendingPrompt = null;

@@ -1315,13 +1315,22 @@ public class RustProtocolAdapterShould {
 
             session.startMatch(1L, "d0", "d1", "Alice", "Bob");
             session.applyNextLine();
+
+            // Before notifyViewOpened(), CMatchUI.openView() has not initialized
+            // sortedPlayers / VField / VHand yet — only setGameView may run, never
+            // the incremental zone/life/mana/card channels (which would NPE in
+            // CMatchUI.getPlayerIndex).
+            Mockito.verify(gui).setGameView(session.getGameView());
+            Mockito.verify(gui, Mockito.never()).updateZones(any());
+            Mockito.verify(gui, Mockito.never()).updateLives(any());
+            Mockito.verify(gui, Mockito.never()).updateManaPool(any());
+            Mockito.verify(gui, Mockito.never()).updateCards(any());
+
             session.notifyViewOpened();
             session.syncMatchChrome();
 
-            // The initial snapshot installs the game view exactly once and drives the
-            // four incremental channels for the newly tracked objects (SU6 replaces
-            // the old per-line setGameView re-drive that ran refreshAllViews()).
-            Mockito.verify(gui).setGameView(session.getGameView());
+            // Opening the view flushes the deferred initial packet's four incremental
+            // channels so the opening hand, zone counts, life totals, and cards render.
             Mockito.verify(gui).updateZones(any());
             Mockito.verify(gui).updateLives(any());
             Mockito.verify(gui).updateManaPool(any());
