@@ -62,6 +62,7 @@ final class RustStateDecoder {
                     if (zone != null && zone != ZoneType.Battlefield) {
                         props.putIfAbsent(TrackableProperty.Tapped, false);
                         props.putIfAbsent(TrackableProperty.Attacking, false);
+                        props.putIfAbsent(TrackableProperty.Blocking, false);
                     }
                 }
                 objectDeltas.put(deltaKey, props);
@@ -93,13 +94,14 @@ final class RustStateDecoder {
             }
             case DeltaPacket.TYPE_CARD_VIEW -> {
                 props.putIfAbsent(TrackableProperty.AttachedCards, List.of());
-                // A fresh CardView starts untapped and unattacked. Defaulting the
-                // face state here also keeps re-emitted snapshots diffable: the
-                // snapshot path stamps Tapped/Attacking=false onto tracked cards
-                // that are off the battlefield, and new-object baselines must
-                // carry the same keys or every resnapshot would read as a change.
+                // A fresh CardView starts untapped, unattacked, and unblocked. Defaulting
+                // the face state here also keeps re-emitted snapshots diffable: the
+                // snapshot path stamps Tapped/Attacking/Blocking=false onto tracked cards
+                // that are off the battlefield, and new-object baselines must carry the
+                // same keys or every resnapshot would read as a change.
                 props.putIfAbsent(TrackableProperty.Tapped, false);
                 props.putIfAbsent(TrackableProperty.Attacking, false);
+                props.putIfAbsent(TrackableProperty.Blocking, false);
             }
             case DeltaPacket.TYPE_PLAYER_VIEW -> {
                 for (final ZoneType zone : ZoneType.values()) {
